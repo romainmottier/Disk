@@ -241,7 +241,6 @@ wave_convergence(const simulation_options& geo, const wave_options& wo)
                     extra = " energy " + std::to_string(E0) + " -> " + std::to_string(0.5 * y.dot(sys.apply_M(y)));
             }
             else {
-                second_order_operator<cut_mesh_type> op(sys, wo.faces == "splitting");
                 size_t NT = sys.NT;
                 /* Ritz projection with a mass shift of the exact solution at
                  * time t: (K + M) x = F(t) - M Pi x''(t) - C Pi x'(t) + M Pi x(t)
@@ -251,19 +250,28 @@ wave_convergence(const simulation_options& geo, const wave_options& wo)
                 /* (K + M) solved by elimination of the cell unknowns, block
                  * diagonal (one block per cluster), then a factorization on
                  * the faces */
-                typename wave_system<cut_mesh_type>::ritz_solver ritz_solver(sys, wo.faces != "direct" && wo.faces != "ldlt");
-                auto ritz = [&](T t) -> dvec<T> {
-                    auto ftt = [&](const point_type& x) { return sol.ddphi(x, t); };
-                    auto utt = [&](const point_type& x) -> vec { return sol.dv(x, t); };
-                    dvec<T> b = load(t) - sys.apply_M(sys.project(ftt, utt, zero_v, zero_m))
-                              - sys.C * sys.project(p_at(t), v_at(t), zero_v, zero_m)
-                              + sys.apply_M(sys.project(phi_at(t), u_at(t), zero_v, zero_m));
-                    return ritz_solver.solve(b);
-                };
+                /* initial data first, the factorization of the Ritz projection
+                 * being released before that of the faces (peak memory) */
+                dvec<T> ritz0, ritz1;
+                {
+                    typename wave_system<cut_mesh_type>::ritz_solver ritz_solver(sys, wo.faces != "direct" && wo.faces != "ldlt");
+                    auto ritz = [&](T t) -> dvec<T> {
+                        auto ftt = [&](const point_type& x) { return sol.ddphi(x, t); };
+                        auto utt = [&](const point_type& x) -> vec { return sol.dv(x, t); };
+                        dvec<T> b = load(t) - sys.apply_M(sys.project(ftt, utt, zero_v, zero_m))
+                                  - sys.C * sys.project(p_at(t), v_at(t), zero_v, zero_m)
+                                  + sys.apply_M(sys.project(phi_at(t), u_at(t), zero_v, zero_m));
+                        return ritz_solver.solve(b);
+                    };
+                    ritz0 = ritz(0);
+                    if (wo.scheme == "leapfrog")
+                        ritz1 = ritz(dt);
+                }
+                second_order_operator<cut_mesh_type> op(sys, wo.faces == "splitting");
                 if (wo.scheme == "leapfrog") {
                     typename wave_system<cut_mesh_type>::leapfrog_inverse Ainv(sys, dt);
-                    dvec<T> x0 = ritz(0);
-                    dvec<T> x1 = ritz(dt);
+                    dvec<T> x0 = ritz0;
+                    dvec<T> x1 = ritz1;
                     dvec<T> x2;
                     for (size_t n = 1; n <= N; n++) {
                         dvec<T> rhs = sys.apply_M(2.0*x1 - x0) + (0.5*dt) * (sys.C * x0)
@@ -287,7 +295,7 @@ wave_convergence(const simulation_options& geo, const wave_options& wo)
                         return R;
                     };
                     dvec<T> Y(2*NT);
-                    Y.head(NT) = ritz(0);
+                    Y.head(NT) = ritz0;
                     Y.tail(NT) = sys.project(p_at(0), v_at(0), zero_v, zero_m);
                     for (size_t n = 0; n < N; n++)
                         erk_step(tab, f, n*dt, dt, Y);

@@ -78,7 +78,8 @@ def jobs():
 
     # 3D convergence: sphere, hexahedra N^3 and tetrahedra 6 N^3 (one job per
     # mesh; meshes chosen so that every cell is cut once, without local
-    # refinement); second order: faces by conjugate gradient (memory)
+    # refinement); second order: faces by a direct solver (the conjugate
+    # gradient needs 80-100 iterations per solve in 3D, 4x slower)
     for M, Ns, fac in ((3, (4, 5, 7, 10, 14), 0.6), (4, (5, 7, 9, 11, 13), 0.35)):
         for f in (1, 2):
             for m in ('agglo', 'ext'):
@@ -86,8 +87,12 @@ def jobs():
                     for k in (1, 2, 3):
                         cfl = round(fac * CFL2D[(f, m)][k], 4)
                         cells = N**3 * (6 if M == 4 else 1)
-                        mem = 0.5 + 1.4e-3 * cells * (k + 1)**3 / 64   # measured: tets N = 13, k = 3: 17.5 GB
-                        faces = ' --faces cg' if f == 2 else ''
+                        w = cells * (k + 1)**3 / 64
+                        if f == 1:   # matrix-free (measured: tets N = 13, k = 3, below 2 GB)
+                            mem = 0.5 + 2.5e-4 * w
+                        else:        # factorizations of the faces (measured: tets N = 9, k = 3: 8.9 GB)
+                            mem = 0.5 + 8.9 * (w / 4374)**1.33
+                        faces = ''
                         add('conv3d', f'M{M}_f{f}_{m}_k{k}_N{N:02d}',
                             f'-M {M} -i 0 -N {N} -L 0 -l 0 -K {k} -k {k} --formulation {f} {method_args(m)} '
                             f'--scheme erk4 --cfl {cfl}{faces}', mem, 4 if mem > 3 else 1)
@@ -172,6 +177,20 @@ def run(J, binary, outdir, nmax, mem_budget, thr_budget=22):
                 continue
             d = os.path.join(outdir, g, name)
             os.makedirs(d, exist_ok=True)
+            # another runner may have run it or be running it
+            lock = os.path.join(d, 'running.lock')
+            donep = os.path.join(outdir, g, 'done.txt')
+            if os.path.exists(donep) and any(l.split()[:3] == [name, 'exit', '0'] for l in open(donep)) \
+                    and os.path.exists(os.path.join(d, 'args.txt')) and open(os.path.join(d, 'args.txt')).read().strip() == args.strip():
+                todo.remove(j)
+                continue
+            if os.path.exists(lock):
+                try:
+                    os.kill(int(open(lock).read().split()[0]), 0)
+                    todo.remove(j)
+                    continue
+                except (OSError, ValueError, IndexError):
+                    pass
             for fn in ('cfl.txt', 'wave_errors.txt', 'energy.txt'):
                 if os.path.exists(os.path.join(d, fn)):
                     os.remove(os.path.join(d, fn))
@@ -179,6 +198,7 @@ def run(J, binary, outdir, nmax, mem_budget, thr_budget=22):
             env = dict(os.environ, LC_ALL='C', OMP_NUM_THREADS=str(thr), MKL_NUM_THREADS=str(thr))
             p = subprocess.Popen([binary] + args.split(), cwd=d, env=env,
                                  stdout=open(os.path.join(d, 'out.txt'), 'w'), stderr=subprocess.STDOUT)
+            open(lock, 'w').write(f'{p.pid}\n')
             running[p] = (j, time.time())
             used += mem
             used_thr += thr
@@ -188,6 +208,9 @@ def run(J, binary, outdir, nmax, mem_budget, thr_budget=22):
             if p.poll() is None:
                 continue
             (g, name, args, mem, thr), t0 = running.pop(p)
+            lockp = os.path.join(outdir, g, name, 'running.lock')
+            if os.path.exists(lockp):
+                os.remove(lockp)
             used -= mem
             used_thr -= thr
             with open(os.path.join(outdir, g, 'done.txt'), 'a') as f:
