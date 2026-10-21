@@ -1,0 +1,234 @@
+/*
+ * Application of the unfitted HHO method for the elasto-acoustic wave
+ * equations: a Ricker point source in the fluid, zero initial data,
+ * snapshots of the pressure and of the solid velocity sampled on a uniform
+ * grid (Cartesian meshes; a plane z = const in 3D), and history of the
+ * discrete energy.
+ *
+ * Snapshot files snapshot_<i>.bin: int32 nx, ny, float64 time, then float32
+ * arrays (row-major, y slowest) mask (0 fluid, 1 solid, -1 not sampled),
+ * pressure (fluid), velocity components (solid).
+ */
+
+#pragma once
+
+#include <cstdint>
+#include <fstream>
+#include <sstream>
+#include <string>
+#include <vector>
+
+#include "unfitted_wave_run.hpp"
+
+namespace uwave {
+
+/* Ricker wavelet of central frequency f0, delayed by t0 */
+template<typename T>
+T ricker(T t, T f0, T t0) {
+    T a = M_PI*M_PI*f0*f0*(t - t0)*(t - t0);
+    return (1.0 - 2.0*a) * std::exp(-a);
+}
+
+/* Values of the cell unknowns x on a uniform grid of [0,1]^2 (or of the
+ * plane z = zplane of [0,1]^3): fluid primal scalar and solid primal vector */
+template<disk::CutMesh Mesh>
+void
+write_snapshot(const wave_system<Mesh>& sys, const dvec<typename Mesh::coordinate_type>& x, size_t n,
+               typename Mesh::coordinate_type zplane, typename Mesh::coordinate_type time,
+               bool pressure_sign_flip, const std::string& filename)
+{
+    using T = typename Mesh::coordinate_type;
+    static const size_t DIM = Mesh::dimension;
+    const auto& msh = sys.msh;
+    std::vector<float> mask(n*n, -1.0f), pres(n*n, 0.0f), vel(DIM*n*n, 0.0f);
+    T dx = 1.0 / n;
+    const auto& ls = *msh.level_set_function;
+
+    for (size_t e = 0; e < sys.elems.size(); e++) {
+        const auto& E = sys.elems[e];
+        disk::cut_scalar_basis<Mesh> cb(E.frame, sys.deg.kc);
+        size_t r = sys.cell_off[e] + sys.dual_len[e];
+        for (auto m : E.members) {
+            auto pts = points(msh, msh[m]);
+            auto lo = pts[0], hi = pts[0];
+            for (auto& p : pts)
+                for (size_t d = 0; d < DIM; d++) {
+                    lo[d] = std::min(lo[d], p[d]);
+                    hi[d] = std::max(hi[d], p[d]);
+                }
+            if constexpr (DIM == 3)
+                if (zplane < lo[2] || zplane > hi[2])
+                    continue;
+            long i0 = std::max<long>(0, std::floor(lo[0]/dx - 0.5)), i1 = std::min<long>(n-1, std::ceil(hi[0]/dx));
+            long j0 = std::max<long>(0, std::floor(lo[1]/dx - 0.5)), j1 = std::min<long>(n-1, std::ceil(hi[1]/dx));
+            for (long j = j0; j <= j1; j++)
+                for (long i = i0; i <= i1; i++) {
+                    typename Mesh::point_type pt;
+                    pt[0] = (i + 0.5)*dx;
+                    pt[1] = (j + 0.5)*dx;
+                    if constexpr (DIM == 3)
+                        pt[2] = zplane;
+                    bool inside = true;
+                    for (size_t d = 0; d < DIM; d++)
+                        inside = inside && pt[d] >= lo[d] && pt[d] <= hi[d];
+                    if (!inside)
+                        continue;
+                    auto side = (ls(pt) < 0) ? disk::location::IN_NEGATIVE_SIDE : disk::location::IN_POSITIVE_SIDE;
+                    if (side != E.side)
+                        continue;
+                    auto phi = cb.eval_basis(pt);
+                    size_t g = j*n + i;
+                    if (E.med == medium::fluid) {
+                        T v = phi.dot(x.segment(r, phi.size()));
+                        mask[g] = 0.0f;
+                        pres[g] = float(pressure_sign_flip ? -v : v);
+                    }
+                    else {
+                        mask[g] = 1.0f;
+                        for (size_t d = 0; d < DIM; d++) {
+                            T v = 0;
+                            for (Eigen::Index b = 0; b < phi.size(); b++)
+                                v += phi(b) * x(r + DIM*b + d);
+                            vel[d*n*n + g] = float(v);
+                        }
+                    }
+                }
+        }
+    }
+    std::ofstream ofs(filename, std::ios::binary);
+    int32_t nn[2] = {int32_t(n), int32_t(n)};
+    double tt = time;
+    ofs.write((const char*)nn, sizeof(nn));
+    ofs.write((const char*)&tt, sizeof(tt));
+    ofs.write((const char*)mask.data(), mask.size()*sizeof(float));
+    ofs.write((const char*)pres.data(), pres.size()*sizeof(float));
+    ofs.write((const char*)vel.data(), vel.size()*sizeof(float));
+}
+
+template<typename Mesh>
+void
+wave_application(const simulation_options& geo, const wave_options& wo)
+{
+    using T = typename Mesh::coordinate_type;
+    static const size_t DIM = Mesh::dimension;
+    using pre = preprocessor<Mesh>;
+    using cut_mesh_type = typename pre::cut_mesh_type;
+    using point_type = typename Mesh::point_type;
+
+    auto level_set_function = pre::make_level_set_function(geo);
+    materials<T> mt;
+    mt.rho_f = wo.mat.rho_f; mt.c_f = wo.mat.c_f; mt.rho_s = wo.mat.rho_s; mt.cp = wo.mat.cp; mt.cs = wo.mat.cs;
+    size_t k = geo.degree, l = geo.l_divs;
+
+    stopwatch sw;
+    wave_degrees deg;
+    deg.kf = k;
+    deg.kd = k;
+    deg.kc = (wo.formulation == 1) ? k : k + 1;
+    auto msh = pre::msh_generation(level_set_function, l, geo, geometry_options(geo, k), wo.method == 1);
+    disk::cut_agglomeration agglo;
+    if (wo.method == 0)
+        agglo = disk::make_cell_agglomeration(msh, false, geo.pairing != 0);
+    auto macros = make_macro_cells(msh, agglo);
+    disk::cut_basis_options<T, DIM> bopt;
+    bopt.kind = disk::cut_basis_kind::orthonormal;
+    bopt.cache = std::make_shared<disk::cut_basis_cache<T, DIM>>();
+    bopt.cache->degree = deg.kc;
+    bopt.cache->face_degree = deg.kf;
+    auto elems = (wo.method == 1) ? make_wave_elements_extension(msh, wo.solid_negative, deg.kc, bopt.cache.get())
+                                  : make_wave_elements(msh, macros, wo.solid_negative, deg.kc, bopt.cache.get());
+    T h = 0;
+    for (auto& cl : msh)
+        h = std::max(h, diameter(msh, cl));
+    wave_system<cut_mesh_type> sys(msh, std::move(elems), wo, deg, bopt);
+    sys.assemble();
+
+    /* source: Ricker wavelet times a Gaussian centered at src, in the fluid
+     * equation */
+    point_type src;
+    for (size_t d = 0; d < DIM; d++)
+        src[d] = wo.src[d];
+    T width = wo.src_width, f0 = wo.f0, t0 = (wo.t0 > 0) ? wo.t0 : 1.2/wo.f0;
+    T gnorm = 1.0 / std::pow(2.0*M_PI*width*width, 0.5*DIM);
+    dvec<T> Fsrc = dvec<T>::Zero(sys.NT);
+    for (size_t e = 0; e < sys.elems.size(); e++) {
+        if (sys.elems[e].med != medium::fluid)
+            continue;
+        const auto& eq = sys.equad[e];
+        dvec<T> g(eq.w.size());
+        for (size_t q = 0; q < eq.pts.size(); q++)
+            g(q) = eq.w(q) * gnorm * std::exp(-(eq.pts[q] - src).to_vector().squaredNorm() / (2.0*width*width));
+        Fsrc.segment(sys.cell_off[e] + sys.dual_len[e], eq.C.cols()) += eq.C.transpose() * g;
+    }
+    auto load = [&](T t) -> dvec<T> { return ricker(t, f0, t0) * Fsrc; };
+
+    size_t N = wo.steps;
+    if (N == 0)
+        N = std::max<size_t>(1, std::ceil(wo.tf * mt.c_max() / (wo.cfl * h)));
+    T dt = wo.tf / N;
+    std::cout << "    Application: " << msh.cells_size() << " cells, " << sys.elems.size() << " elements, " << sys.NT
+              << " cell + " << sys.NF << " face unknowns, dt = " << dt << ", " << N << " steps, assembly "
+              << sw.toc() << " s" << std::endl;
+
+    /* snapshot times */
+    std::vector<T> snaps;
+    {
+        std::stringstream ss(wo.snapshots);
+        std::string tok;
+        while (std::getline(ss, tok, ','))
+            if (!tok.empty())
+                snaps.push_back(std::stod(tok));
+    }
+    size_t next_snap = 0, isnap = 0;
+    std::ofstream efs("energy.txt");
+    efs << std::setprecision(16);
+    T zplane = 0.5;
+    auto snap_name = [&]() { return "snapshot_" + std::to_string(isnap++) + ".bin"; };
+
+    sw.tic();
+    if (wo.formulation == 1) {
+        first_order_operator<cut_mesh_type> op(sys);
+        auto f = [&](T t, const dvec<T>& y) -> dvec<T> { return op.B*y + op.Minv*load(t); };
+        dvec<T> y = dvec<T>::Zero(sys.NT);
+        erk_tableau<T> tab(4);
+        for (size_t n = 0; n < N; n++) {
+            erk_step(tab, f, n*dt, dt, y);
+            T t = (n+1)*dt;
+            if (n % wo.energy_every == 0)
+                efs << t << " " << 0.5 * y.dot(sys.M * y) << std::endl;
+            while (next_snap < snaps.size() && t >= snaps[next_snap] - 0.5*dt) {
+                write_snapshot(sys, y, wo.grid, zplane, t, true, snap_name());
+                next_snap++;
+            }
+        }
+    }
+    else {
+        second_order_operator<cut_mesh_type> op(sys, wo.faces == "splitting");
+        sparse<T> A = sys.M + (0.5*dt) * sys.C;
+        sparse<T> Ainv = group_inverse(A, coupled_groups(sys));
+        dvec<T> x0 = dvec<T>::Zero(sys.NT), x1 = x0, x2;
+        for (size_t n = 1; n <= N; n++) {
+            dvec<T> Sx = op.stiffness(x1);
+            dvec<T> rhs = sys.M * (2.0*x1 - x0) + (0.5*dt) * (sys.C * x0) + dt*dt * (load(n*dt) - Sx);
+            x2 = Ainv * rhs;
+            T t = n*dt;
+            if (n % wo.energy_every == 0) {
+                dvec<T> d = (x2 - x1) / dt;
+                efs << t + 0.5*dt << " " << 0.5 * d.dot(sys.M * d) + 0.5 * x2.dot(Sx) << std::endl;
+            }
+            while (next_snap < snaps.size() && t >= snaps[next_snap] - 0.5*dt) {
+                dvec<T> w = (x2 - x0) / (2.0*dt);   // time derivative at t_n: p = d_t phi, v = d_t u
+                write_snapshot(sys, w, wo.grid, zplane, t, true, snap_name());
+                next_snap++;
+            }
+            x0 = x1;
+            x1 = x2;
+        }
+        if (op.fp_calls > 0)
+            std::cout << "    fixed point: " << double(op.fp_iterations)/op.fp_calls << " iterations on average, max "
+                      << op.fp_max_iter << std::endl;
+    }
+    std::cout << "    Time loop: " << sw.toc() << " s, " << isnap << " snapshots" << std::endl;
+}
+
+} // namespace uwave

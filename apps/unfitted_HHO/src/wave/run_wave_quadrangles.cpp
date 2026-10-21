@@ -1,5 +1,5 @@
 /* Unfitted HHO for the elasto-acoustic waves on quadrangles */
-#include "unfitted_wave_run.hpp"
+#include "wave_application.hpp"
 
 void run_wave_quadrangles(const simulation_options& geo, const uwave::wave_options& wo)
 {

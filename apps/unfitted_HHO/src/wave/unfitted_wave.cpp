@@ -13,13 +13,16 @@
  * --eta-f, --eta-s, --stab-h, --gamma, --gamma-factor, --gamma-local,
  * --eta-N, --eta-M (polynomial extension: weights of s^N and of the mass
  * stabilization), --rho-f, --c-f, --rho-s, --cp, --cs, --energy, --time poly|sin (time
- * dependence of the manufactured solution), --cfl-study 1.
+ * dependence of the manufactured solution), --cfl-study 1,
+ * --test 1 (application: Ricker source in the fluid, --src x,y[,z], --f0,
+ * --t0, --src-width, --snapshots t1,t2,..., --grid n, --energy-every n).
  * Example (first order, circle, k = 0..3, levels 0..4):
  *   ./unfitted_wave -k 3 -l 4 --formulation 1
  */
 
 #include <getopt.h>
 #include <iostream>
+#include <sstream>
 #include <string>
 
 #include "unfitted_wave_run.hpp"
@@ -57,6 +60,14 @@ int main(int argc, char** argv)
         {"time",        required_argument, nullptr, 1023},
         {"eta-N",       required_argument, nullptr, 1024},
         {"eta-M",       required_argument, nullptr, 1025},
+        {"test",        required_argument, nullptr, 1026},
+        {"src",         required_argument, nullptr, 1027},
+        {"f0",          required_argument, nullptr, 1028},
+        {"t0",          required_argument, nullptr, 1029},
+        {"src-width",   required_argument, nullptr, 1030},
+        {"snapshots",   required_argument, nullptr, 1031},
+        {"grid",        required_argument, nullptr, 1032},
+        {"energy-every",required_argument, nullptr, 1033},
         {nullptr, 0, nullptr, 0}
     };
 
@@ -107,6 +118,20 @@ int main(int argc, char** argv)
             case 1023: wo.time_poly = (std::string(optarg) != "sin"); break;
             case 1024: wo.eta_N = std::atof(optarg); break;
             case 1025: wo.eta_M = std::atof(optarg); break;
+            case 1026: wo.test = std::atoi(optarg); break;
+            case 1027: {
+                std::stringstream ss(optarg);
+                std::string tok;
+                for (size_t d = 0; d < 3 && std::getline(ss, tok, ','); d++)
+                    wo.src[d] = std::stod(tok);
+                break;
+            }
+            case 1028: wo.f0 = std::atof(optarg); break;
+            case 1029: wo.t0 = std::atof(optarg); break;
+            case 1030: wo.src_width = std::atof(optarg); break;
+            case 1031: wo.snapshots = optarg; break;
+            case 1032: wo.grid = std::atoi(optarg); break;
+            case 1033: wo.energy_every = std::max(1, std::atoi(optarg)); break;
             default:
                 std::cout << "wrong arguments" << std::endl;
                 return 1;

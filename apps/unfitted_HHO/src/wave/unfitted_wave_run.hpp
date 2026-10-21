@@ -161,6 +161,45 @@ wave_convergence(const simulation_options& geo, const wave_options& wo)
             };
             double t_asm = sw.toc();
 
+            /* CFL study: spectral radius of the evolution operator (no time
+             * integration). First order: ERK4 stable for dt rho(B) <~ 2.8;
+             * second order: leapfrog stable for dt^2 lambda_max(M^-1 K) < 4,
+             * ERK4 for dt rho <~ 2.8, rho the spectral radius of the
+             * operator (x, x') -> (x', -M^-1 (K x + C x')). */
+            if (wo.cfl_study) {
+                T fmin = 1;
+                for (auto& E : sys.elems)
+                    fmin = std::min(fmin, E.measure / measure(msh, msh[E.members[0]]));
+                T cfl_a = 0, cfl_b = 0, rho = 0, lam = 0;
+                if (wo.formulation == 1) {
+                    first_order_operator<cut_mesh_type> op(sys);
+                    rho = spectral_radius<T>([&](const dvec<T>& x) -> dvec<T> { return op.B * x; }, sys.NT, 1000);
+                    cfl_a = 2.8 / rho * mt.c_max() / h;
+                }
+                else {
+                    second_order_operator<cut_mesh_type> op(sys, wo.faces == "splitting");
+                    lam = spectral_radius<T>([&](const dvec<T>& x) -> dvec<T> { return op.Minv * op.stiffness(x); },
+                                             sys.NT, 1000);
+                    size_t NT = sys.NT;
+                    rho = spectral_radius<T>([&](const dvec<T>& Y) -> dvec<T> {
+                        dvec<T> R(2*NT);
+                        R.head(NT) = Y.tail(NT);
+                        R.tail(NT) = -(op.Minv * (op.stiffness(Y.head(NT)) + sys.C * Y.tail(NT)));
+                        return R;
+                    }, 2*NT, 1000);
+                    cfl_a = 2.0 / std::sqrt(lam) * mt.c_max() / h;
+                    cfl_b = 2.8 / rho * mt.c_max() / h;
+                }
+                std::cout << "      CFL: formulation " << wo.formulation << " k " << k << " l " << l << " R " << geo.radius
+                          << " min fraction " << fmin << " rho " << rho << " lambda_max " << lam << " cfl "
+                          << cfl_a << " " << cfl_b << std::endl;
+                std::ofstream cf("cfl.txt", std::ios::app);
+                cf << std::setprecision(10) << wo.formulation << " " << wo.method << " " << k << " " << l << " "
+                   << geo.radius << " " << geo.threshold << " " << wo.eta_M << " " << sys.eta_N() << " " << fmin
+                   << " " << h << " " << rho << " " << lam << " " << cfl_a << " " << cfl_b << std::endl;
+                continue;
+            }
+
             /* time step */
             size_t N = wo.steps;
             if (N == 0)
@@ -182,11 +221,6 @@ wave_convergence(const simulation_options& geo, const wave_options& wo)
             sw.tic();
             if (wo.formulation == 1) {
                 first_order_operator<cut_mesh_type> op(sys);
-                if (wo.cfl_study) {
-                    T rho = spectral_radius<T>([&](const dvec<T>& x) -> dvec<T> { return op.B * x; }, sys.NT);
-                    std::cout << "      spectral radius of B: " << rho << ", ERK4 limit dt ~ 2.8/rho = " << 2.8/rho
-                              << " (cfl " << 2.8/rho * mt.c_max() / h << "), dt = " << dt << std::endl;
-                }
                 auto f = [&](T t, const dvec<T>& y) -> dvec<T> { return op.B*y + op.Minv*load(t); };
                 dvec<T> y = sys.project(p_at(0), v_at(0), q_at(0), s_at(0));
                 erk_tableau<T> tab(wo.scheme == "leapfrog" ? 4 : std::stoi(wo.scheme.substr(3)));
@@ -301,6 +335,9 @@ wave_convergence(const simulation_options& geo, const wave_options& wo)
     }
 }
 
+template<typename Mesh>
+void wave_application(const simulation_options& geo, const wave_options& wo);
+
 } // namespace uwave
 
 void run_wave_quadrangles(const simulation_options& geo, const uwave::wave_options& wo);
@@ -326,5 +363,8 @@ run_wave_mesh(const simulation_options& geo, const uwave::wave_options& wo)
             run_wave_polyhedra(g, wo);
         return;
     }
-    uwave::wave_convergence<Mesh>(geo, wo);
+    if (wo.test == 1)
+        uwave::wave_application<Mesh>(geo, wo);
+    else
+        uwave::wave_convergence<Mesh>(geo, wo);
 }

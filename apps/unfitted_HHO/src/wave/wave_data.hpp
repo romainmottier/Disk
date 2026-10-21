@@ -62,8 +62,15 @@ struct wave_options {
     bool        gamma_local = false;// gamma* per element instead of global
     double      eta_N = -1.0;       // polynomial extension, s^N: x >= 0 fixed; x < 0: |x| (first order),
                                     //   |x| 20 (k+1)^2 (second order)
-    double      eta_M = 10.0;       // polynomial extension: weight of the mass stabilization
-    size_t      test = 0;           // 0: manufactured solution (convergence)
+    double      eta_M = 1000.0;     // polynomial extension: weight of the mass stabilization (governs the time step)
+    size_t      test = 0;           // 0: manufactured solution (convergence), 1: application (Ricker source)
+    std::array<double, 3> src = {0.5, 0.1, 0.5}; // application: center of the source (fluid)
+    double      f0 = 12.0;          // application: central frequency of the Ricker wavelet
+    double      t0 = -1.0;          // application: delay (< 0: 1.2 / f0)
+    double      src_width = 0.01;   // application: width of the Gaussian of the source
+    std::string snapshots = "";     // application: times of the snapshots, comma separated
+    size_t      grid = 800;         // application: snapshot grid (grid x grid points)
+    size_t      energy_every = 10;  // application: energy written every n steps
     bool        time_poly = true;   // manufactured solution polynomial (true) or sinusoidal in time
     materials<double> mat;
     size_t      cfl_study = 0;      // 1: estimate the spectral radius of the evolution operator
