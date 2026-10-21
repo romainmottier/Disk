@@ -33,7 +33,9 @@ def method_args(m, eta_m=ETA_M):
 def jobs():
     J = []
 
-    def add(group, name, args, mem=2.0):
+    def add(group, name, args, mem=None):
+        if mem is None:
+            mem = 0.6 if group == 'cfl' else 2.0   # measured: CFL jobs (N = 40) below 0.5 GB
         J.append((group, name, args, mem))
 
     # description of a cut mesh (figure)
@@ -79,8 +81,8 @@ def jobs():
                 for N in Ns:
                     for k in (1, 2, 3):
                         cfl = round(fac * CFL2D[(f, m)][k], 4)
-                        cells = N**3 * (6 * 0.7 if M == 4 else 1)
-                        mem = (0.3 + 1.2e-3 * cells * (k + 1)**3 / 64) * (1.5 if f == 2 else 1.0)
+                        cells = N**3 * (6 if M == 4 else 1)
+                        mem = 0.5 + 1.4e-3 * cells * (k + 1)**3 / 64   # measured: tets N = 13, k = 3: 17.5 GB
                         faces = ' --faces cg' if f == 2 else ''
                         add('conv3d', f'M{M}_f{f}_{m}_k{k}_N{N:02d}',
                             f'-M {M} -i 0 -N {N} -L 0 -l 0 -K {k} -k {k} --formulation {f} {method_args(m)} '
@@ -99,11 +101,6 @@ def jobs():
                     add('cfl', f'f{f}_{m}_th{th}_R{i:02d}',
                         f'-M 0 -i 0 -R {R:.6f} -a {th} -N 40 -L 0 -l 0 -K 1 -k 4 --formulation {f} '
                         f'{method_args(m)} --cfl-study 1')
-        for em in (1, 10, 100, 10000):
-            for i, R in enumerate(Rs[::2]):
-                add('cfl', f'f{f}_ext_eM{em}_R{i:02d}',
-                    f'-M 0 -i 0 -R {R:.6f} -N 40 -L 0 -l 0 -K 1 -k 4 --formulation {f} '
-                    f'{method_args("ext", em)} --cfl-study 1')
             # second order, weight of the splitting gamma_D = 3 gamma*_D (fully explicit setting)
             if f == 2:
                 for i, R in enumerate(Rs):
@@ -111,6 +108,11 @@ def jobs():
                     add('cfl', f'f2s_{m}_R{i:02d}',
                         f'-M 0 -i 0 -R {R:.6f} -N 40 -L 0 -l 0 -K 1 -k 4 --formulation 2 {method_args(m)} '
                         f'--gamma-factor 3 --gamma-local 1{sd} --cfl-study 1')
+        for em in (1, 10, 100, 10000):
+            for i, R in enumerate(Rs[::2]):
+                add('cfl', f'f{f}_ext_eM{em}_R{i:02d}',
+                    f'-M 0 -i 0 -R {R:.6f} -N 40 -L 0 -l 0 -K 1 -k 4 --formulation {f} '
+                    f'{method_args("ext", em)} --cfl-study 1')
         # uncut references: the whole domain solid (negative side of a large circle) or fluid
         add('cfl', f'f{f}_uncut_solid', f'-M 0 -i 0 -R 2 -N 40 -L 0 -l 0 -K 1 -k 4 --formulation {f} --cfl-study 1')
         add('cfl', f'f{f}_uncut_fluid',
@@ -131,11 +133,11 @@ def jobs():
     # application: flower-shaped elastic inclusion in a fluid, Ricker source
     snaps = '0.15,0.3,0.45,0.6,0.75,0.9'
     add('app', 'f1_agglo_k3',
-        f'--test 1 -M 0 -i 1 -R 0.25 -N 20 -k 3 -l 4 --formulation 1 --method agglo {MAT_APP} '
-        f'--src 0.5,0.12 --src-width 0.008 --f0 15 --tf 0.9 --cfl 0.03 --snapshots {snaps} --grid 1200', 16.0)
+        f'--test 1 -M 0 -i 1 -R 0.25 -N 20 -k 3 -l 3 --formulation 1 --method agglo {MAT_APP} '
+        f'--src 0.5,0.12 --src-width 0.012 --f0 15 --tf 0.9 --cfl 0.035 --snapshots {snaps} --grid 1000', 2.0)
     add('app', 'f2_agglo_k3',
-        f'--test 1 -M 0 -i 1 -R 0.25 -N 20 -k 3 -l 4 --formulation 2 --method agglo --scheme leapfrog {MAT_APP} '
-        f'--src 0.5,0.12 --src-width 0.008 --f0 15 --tf 0.9 --cfl 0.02 --snapshots {snaps} --grid 1200', 16.0)
+        f'--test 1 -M 0 -i 1 -R 0.25 -N 20 -k 3 -l 3 --formulation 2 --method agglo --scheme leapfrog {MAT_APP} '
+        f'--src 0.5,0.12 --src-width 0.012 --f0 15 --tf 0.9 --cfl 0.018 --snapshots {snaps} --grid 1000', 3.0)
     return J
 
 
