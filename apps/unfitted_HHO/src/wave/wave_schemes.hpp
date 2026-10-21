@@ -64,25 +64,29 @@ void erk_step(const erk_tableau<T>& tab, const F& f, T t, T dt, dvec<T>& y)
             y += dt * tab.b[i] * k[i];
 }
 
-/* Evolution operator of the first-order formulation */
+/* Evolution operator of the first-order formulation, applied in factored
+ * form: B x = -M^-1 (KTT x - KTF KFF^-1 KFT x) (cheaper in memory and in
+ * operations than the assembled dG-like operator, especially in 3D) */
 template<disk::CutMesh Mesh>
 class first_order_operator {
     using T = typename Mesh::coordinate_type;
+    const wave_system<Mesh>& sys;
 
 public:
-    sparse<T> Minv, KFFinv, B;
+    sparse<T> Minv, KFFinv;
 
-    explicit first_order_operator(const wave_system<Mesh>& sys) {
+    explicit first_order_operator(const wave_system<Mesh>& s) : sys(s) {
         KFFinv = group_inverse(sys.KFF, contiguous_groups(sys.piece_off, sys.piece_len));
         Minv = group_inverse(sys.M, sys.mass_groups);
-        sparse<T> KFFinvKFT = KFFinv * sys.KFT;
-        sparse<T> S = sys.KTT - sys.KTF * KFFinvKFT;
-        B = -(Minv * S);
-        B.makeCompressed();
+    }
+
+    dvec<T> apply(const dvec<T>& x) const {
+        dvec<T> xf = KFFinv * (sys.KFT * x);
+        return -(Minv * (sys.KTT * x - sys.KTF * xf));
     }
 
     /* face unknowns of the cell unknowns y */
-    dvec<T> faces(const wave_system<Mesh>& sys, const dvec<T>& y) const {
+    dvec<T> faces(const dvec<T>& y) const {
         return -(KFFinv * (sys.KFT * y));
     }
 };
@@ -98,6 +102,8 @@ class second_order_operator {
     bool use_pardiso = true;
 #endif
     Eigen::SimplicialLDLT<sparse<T>> ldlt;
+    Eigen::ConjugateGradient<sparse<T>, Eigen::Lower|Eigen::Upper> cg;
+    bool use_cg = false;
     sparse<T> Dinv, R;
     dvec<T> xF;    // warm start of the fixed point
 
@@ -110,6 +116,12 @@ public:
         if (splitting) {
             Dinv = group_inverse(sys.DFF, contiguous_groups(sys.piece_off, sys.piece_len));
             R = sys.KFF - sys.DFF;
+        }
+        else if (sys.opts.faces == "cg") {
+            use_cg = true;
+            cg.setTolerance(1e-13);
+            cg.setMaxIterations(20000);
+            cg.compute(sys.KFF);
         }
         else {
 #ifdef HAVE_INTEL_MKL
@@ -133,6 +145,13 @@ public:
     /* xF = -KFF^-1 KFT x */
     dvec<T> faces(const dvec<T>& x) {
         dvec<T> b = -(sys.KFT * x);
+        if (use_cg) {
+            xF = cg.solveWithGuess(b, xF);
+            fp_iterations += cg.iterations();
+            fp_calls++;
+            fp_max_iter = std::max<size_t>(fp_max_iter, cg.iterations());
+            return xF;
+        }
         if (!splitting) {
 #ifdef HAVE_INTEL_MKL
             if (use_pardiso)

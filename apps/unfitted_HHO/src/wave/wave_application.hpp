@@ -188,7 +188,7 @@ wave_application(const simulation_options& geo, const wave_options& wo)
     sw.tic();
     if (wo.formulation == 1) {
         first_order_operator<cut_mesh_type> op(sys);
-        auto f = [&](T t, const dvec<T>& y) -> dvec<T> { return op.B*y + op.Minv*load(t); };
+        auto f = [&](T t, const dvec<T>& y) -> dvec<T> { return op.apply(y) + op.Minv*load(t); };
         dvec<T> y = dvec<T>::Zero(sys.NT);
         erk_tableau<T> tab(4);
         for (size_t n = 0; n < N; n++) {

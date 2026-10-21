@@ -173,7 +173,7 @@ wave_convergence(const simulation_options& geo, const wave_options& wo)
                 T cfl_a = 0, cfl_b = 0, rho = 0, lam = 0;
                 if (wo.formulation == 1) {
                     first_order_operator<cut_mesh_type> op(sys);
-                    rho = spectral_radius<T>([&](const dvec<T>& x) -> dvec<T> { return op.B * x; }, sys.NT, 1000);
+                    rho = spectral_radius<T>([&](const dvec<T>& x) -> dvec<T> { return op.apply(x); }, sys.NT, 1000);
                     cfl_a = 2.8 / rho * mt.c_max() / h;
                 }
                 else {
@@ -221,7 +221,7 @@ wave_convergence(const simulation_options& geo, const wave_options& wo)
             sw.tic();
             if (wo.formulation == 1) {
                 first_order_operator<cut_mesh_type> op(sys);
-                auto f = [&](T t, const dvec<T>& y) -> dvec<T> { return op.B*y + op.Minv*load(t); };
+                auto f = [&](T t, const dvec<T>& y) -> dvec<T> { return op.apply(y) + op.Minv*load(t); };
                 dvec<T> y = sys.project(p_at(0), v_at(0), q_at(0), s_at(0));
                 erk_tableau<T> tab(wo.scheme == "leapfrog" ? 4 : std::stoi(wo.scheme.substr(3)));
                 T E0 = 0.5 * y.dot(sys.M * y);
@@ -239,33 +239,42 @@ wave_convergence(const simulation_options& geo, const wave_options& wo)
                  * (K: full stiffness with the faces). The L2 projection would
                  * excite the high-frequency modes, which the conservative
                  * schemes do not damp. */
-                std::vector<Eigen::Triplet<T>> tr;
-                auto addm = [&](const sparse<T>& A, size_t r0, size_t c0) {
-                    for (int c = 0; c < A.outerSize(); c++)
-                        for (typename sparse<T>::InnerIterator it(A, c); it; ++it)
-                            tr.emplace_back(r0 + it.row(), c0 + it.col(), it.value());
-                };
-                addm(sys.KTT, 0, 0); addm(sys.M, 0, 0); addm(sys.KTF, 0, NT); addm(sys.KFT, NT, 0); addm(sys.KFF, NT, NT);
-                sparse<T> Kfull(NT + sys.NF, NT + sys.NF);
-                Kfull.setFromTriplets(tr.begin(), tr.end());
+                /* (K + M) solved by elimination of the cell unknowns, block
+                 * diagonal (one block per cluster), then a factorization on
+                 * the faces */
+                sparse<T> Att = sys.KTT + sys.M;
+                sparse<T> Ainv_tt = group_inverse(Att, sys.mass_groups);
+                sparse<T> AiKtf = Ainv_tt * sys.KTF;
+                sparse<T> Sf = sys.KFF - sys.KFT * AiKtf;
+                /* direct solver, or conjugate gradient when the faces are not
+                 * factorized (3D) */
+                bool ritz_cg = (wo.faces != "direct" && wo.faces != "ldlt");
 #ifdef HAVE_INTEL_MKL
                 Eigen::PardisoLLT<sparse<T>> ritz_solver;
 #else
                 Eigen::SimplicialLDLT<sparse<T>> ritz_solver;
 #endif
-                ritz_solver.compute(Kfull);
-                if (ritz_solver.info() != Eigen::Success)
-                    throw std::runtime_error("factorization of K + M failed");
+                Eigen::ConjugateGradient<sparse<T>, Eigen::Lower|Eigen::Upper> ritz_cg_solver;
+                if (ritz_cg) {
+                    ritz_cg_solver.setTolerance(1e-13);
+                    ritz_cg_solver.setMaxIterations(50000);
+                    ritz_cg_solver.compute(Sf);
+                }
+                else {
+                    ritz_solver.compute(Sf);
+                    if (ritz_solver.info() != Eigen::Success)
+                        throw std::runtime_error("factorization of the condensed K + M failed");
+                }
                 auto ritz = [&](T t) -> dvec<T> {
                     auto ftt = [&](const point_type& x) { return sol.ddphi(x, t); };
                     auto utt = [&](const point_type& x) -> vec { return sol.dv(x, t); };
                     dvec<T> b = load(t) - sys.M * sys.project(ftt, utt, zero_v, zero_m)
                               - sys.C * sys.project(p_at(t), v_at(t), zero_v, zero_m)
                               + sys.M * sys.project(phi_at(t), u_at(t), zero_v, zero_m);
-                    dvec<T> B = dvec<T>::Zero(NT + sys.NF);
-                    B.head(NT) = b;
-                    dvec<T> X = ritz_solver.solve(B);
-                    return X.head(NT);
+                    dvec<T> Aib = Ainv_tt * b;
+                    dvec<T> rf = -(sys.KFT * Aib);
+                    dvec<T> xf = ritz_cg ? dvec<T>(ritz_cg_solver.solve(rf)) : dvec<T>(ritz_solver.solve(rf));
+                    return Aib - AiKtf * xf;
                 };
                 if (wo.scheme == "leapfrog") {
                     sparse<T> A = sys.M + (0.5*dt) * sys.C;
@@ -305,7 +314,7 @@ wave_convergence(const simulation_options& geo, const wave_options& wo)
                 err.fluid_dual = errt.fluid_primal;   // time derivatives
                 err.solid_dual = errt.solid_primal;
                 if (op.fp_calls > 0)
-                    extra = " fixed point: " + std::to_string(double(op.fp_iterations)/op.fp_calls)
+                    extra = " face iterations: " + std::to_string(double(op.fp_iterations)/op.fp_calls)
                           + " its on average, max " + std::to_string(op.fp_max_iter);
             }
             double t_run = sw.toc();
