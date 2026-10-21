@@ -66,30 +66,59 @@ void erk_step(const erk_tableau<T>& tab, const F& f, T t, T dt, dvec<T>& y)
 
 /* Evolution operator of the first-order formulation, applied in factored
  * form: B x = -M^-1 (KTT x - KTF KFF^-1 KFT x) (cheaper in memory and in
- * operations than the assembled dG-like operator, especially in 3D) */
+ * operations than the assembled dG-like operator, especially in 3D); the
+ * regular elements are processed by blocks in matrix-free mode */
 template<disk::CutMesh Mesh>
 class first_order_operator {
     using T = typename Mesh::coordinate_type;
     const wave_system<Mesh>& sys;
 
 public:
-    sparse<T> Minv, KFFinv;
+    sparse<T> KFFinv;
 
     explicit first_order_operator(const wave_system<Mesh>& s) : sys(s) {
         KFFinv = group_inverse(sys.KFF, contiguous_groups(sys.piece_off, sys.piece_len));
-        Minv = group_inverse(sys.M, sys.mass_groups);
     }
 
     dvec<T> apply(const dvec<T>& x) const {
-        dvec<T> xf = KFFinv * (sys.KFT * x);
-        return -(Minv * (sys.KTT * x - sys.KTF * xf));
+        dvec<T> xf = KFFinv * sys.apply_KFT(x);
+        return sys.apply_B(x, xf);
     }
+
+    dvec<T> minv(const dvec<T>& v) const { return sys.apply_Minv(v); }
 
     /* face unknowns of the cell unknowns y */
     dvec<T> faces(const dvec<T>& y) const {
-        return -(KFFinv * (sys.KFT * y));
+        return -(KFFinv * sys.apply_KFT(y));
     }
 };
+
+/* Preconditioned conjugate gradient for A x = b (A applied by apply,
+ * preconditioner by precond), x: initial guess; stops when the
+ * preconditioned residual is below tol times |x|. Returns the iterations. */
+template<typename T, typename A, typename P>
+size_t pcg(const A& apply, const P& precond, const dvec<T>& b, dvec<T>& x, T tol, size_t max_iter)
+{
+    dvec<T> r = b - apply(x);
+    dvec<T> z = precond(r);
+    if (z.norm() <= tol * x.norm())
+        return 0;
+    dvec<T> p = z;
+    T rz = r.dot(z);
+    for (size_t it = 1; it <= max_iter; it++) {
+        dvec<T> q = apply(p);
+        T alpha = rz / p.dot(q);
+        x += alpha * p;
+        r -= alpha * q;
+        z = precond(r);
+        if (z.norm() <= tol * x.norm())
+            return it;
+        T rz1 = r.dot(z);
+        p = z + (rz1 / rz) * p;
+        rz = rz1;
+    }
+    return max_iter;
+}
 
 /* Face solver and stiffness of the second-order formulation */
 template<disk::CutMesh Mesh>
@@ -105,15 +134,24 @@ class second_order_operator {
     Eigen::ConjugateGradient<sparse<T>, Eigen::Lower|Eigen::Upper> cg;
     bool use_cg = false;
     sparse<T> Dinv, R;
+    sparse<T> Pinv;    // pcg: inverse of the diagonal blocks of KFF
+    bool use_pcg = false;
     dvec<T> xF;    // warm start of the fixed point
 
 public:
-    sparse<T> Minv;
     size_t fp_iterations = 0, fp_calls = 0, fp_max_iter = 0;
 
+    dvec<T> minv(const dvec<T>& v) const { return sys.apply_Minv(v); }
+
     second_order_operator(const wave_system<Mesh>& s, bool split) : sys(s), splitting(split) {
-        Minv = group_inverse(sys.M, sys.mass_groups);
-        if (splitting) {
+        if (sys.opts.faces == "pcg") {
+            /* conjugate gradient preconditioned by the diagonal blocks of KFF
+             * (one per piece of face), warm started */
+            use_pcg = true;
+            Pinv = group_inverse(block_diagonal(sys.KFF, sys.piece_off, sys.piece_len),
+                                 contiguous_groups(sys.piece_off, sys.piece_len));
+        }
+        else if (splitting) {
             sparse<T> D = sys.DFF;
             if (sys.opts.split_dep > 0) {
                 /* faces of the ill-cut subcells: damped block Jacobi */
@@ -163,7 +201,15 @@ public:
 
     /* xF = -KFF^-1 KFT x */
     dvec<T> faces(const dvec<T>& x) {
-        dvec<T> b = -(sys.KFT * x);
+        dvec<T> b = -sys.apply_KFT(x);
+        if (use_pcg) {
+            size_t it = pcg<T>([&](const dvec<T>& v) -> dvec<T> { return sys.KFF * v; },
+                               [&](const dvec<T>& v) -> dvec<T> { return Pinv * v; }, b, xF, T(1e-13), 20000);
+            fp_iterations += it;
+            fp_calls++;
+            fp_max_iter = std::max(fp_max_iter, it);
+            return xF;
+        }
         if (use_cg) {
             xF = cg.solveWithGuess(b, xF);
             fp_iterations += cg.iterations();
@@ -194,7 +240,7 @@ public:
 
     /* Schur complement of the stiffness applied to x */
     dvec<T> stiffness(const dvec<T>& x) {
-        return sys.KTT * x + sys.KTF * faces(x);
+        return sys.apply_KTT(x) + sys.apply_KTF(faces(x));
     }
 };
 

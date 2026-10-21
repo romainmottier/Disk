@@ -57,30 +57,6 @@ T spectral_radius(const Op& A, size_t n_unknowns, size_t iterations = 400)
     return std::exp(logsum / (iterations - iterations/2));
 }
 
-/* Groups of cell unknowns coupled by M + dt/2 C: elements connected through
- * the interface pieces of their cut cells */
-template<disk::CutMesh Mesh>
-std::vector<std::vector<size_t>>
-coupled_groups(const wave_system<Mesh>& sys)
-{
-    std::vector<size_t> parent(sys.elems.size());
-    std::iota(parent.begin(), parent.end(), 0);
-    std::function<size_t(size_t)> find = [&](size_t c) { return parent[c] == c ? c : parent[c] = find(parent[c]); };
-    for (auto& iq : sys.iquad)
-        parent[find(iq.es)] = find(iq.ef);
-    for (size_t e = 0; e < sys.elems.size(); e++)
-        if (sys.elems[e].partner >= 0)
-            parent[find(e)] = find(sys.elems[e].partner);
-    std::map<size_t, std::vector<size_t>> comp;
-    for (size_t e = 0; e < sys.elems.size(); e++)
-        for (size_t i = 0; i < sys.cell_len[e]; i++)
-            comp[find(e)].push_back(sys.cell_off[e] + i);
-    std::vector<std::vector<size_t>> ret;
-    for (auto& c : comp)
-        ret.push_back(std::move(c.second));
-    return ret;
-}
-
 /* Description of the elements (2D, for the figures): "cell id x y x y ..."
  * (vertices), "interface id x y x y ..." (points of T^Gamma), "element e side
  * medium ill_cut partner members..." */
@@ -211,13 +187,13 @@ wave_convergence(const simulation_options& geo, const wave_options& wo)
                 }
                 else {
                     second_order_operator<cut_mesh_type> op(sys, wo.faces == "splitting");
-                    lam = spectral_radius<T>([&](const dvec<T>& x) -> dvec<T> { return op.Minv * op.stiffness(x); },
+                    lam = spectral_radius<T>([&](const dvec<T>& x) -> dvec<T> { return op.minv(op.stiffness(x)); },
                                              sys.NT, 1000);
                     size_t NT = sys.NT;
                     rho = spectral_radius<T>([&](const dvec<T>& Y) -> dvec<T> {
                         dvec<T> R(2*NT);
                         R.head(NT) = Y.tail(NT);
-                        R.tail(NT) = -(op.Minv * (op.stiffness(Y.head(NT)) + sys.C * Y.tail(NT)));
+                        R.tail(NT) = -op.minv(op.stiffness(Y.head(NT)) + sys.C * Y.tail(NT));
                         return R;
                     }, 2*NT, 1000);
                     cfl_a = 2.0 / std::sqrt(lam) * mt.c_max() / h;
@@ -254,15 +230,15 @@ wave_convergence(const simulation_options& geo, const wave_options& wo)
             sw.tic();
             if (wo.formulation == 1) {
                 first_order_operator<cut_mesh_type> op(sys);
-                auto f = [&](T t, const dvec<T>& y) -> dvec<T> { return op.apply(y) + op.Minv*load(t); };
+                auto f = [&](T t, const dvec<T>& y) -> dvec<T> { return op.apply(y) + op.minv(load(t)); };
                 dvec<T> y = sys.project(p_at(0), v_at(0), q_at(0), s_at(0));
                 erk_tableau<T> tab(wo.scheme == "leapfrog" ? 4 : std::stoi(wo.scheme.substr(3)));
-                T E0 = 0.5 * y.dot(sys.M * y);
+                T E0 = 0.5 * y.dot(sys.apply_M(y));
                 for (size_t n = 0; n < N; n++)
                     erk_step(tab, f, n*dt, dt, y);
                 err = sys.errors(y, p_at(wo.tf), v_at(wo.tf), q_at(wo.tf), s_at(wo.tf));
                 if (wo.energy)
-                    extra = " energy " + std::to_string(E0) + " -> " + std::to_string(0.5 * y.dot(sys.M * y));
+                    extra = " energy " + std::to_string(E0) + " -> " + std::to_string(0.5 * y.dot(sys.apply_M(y)));
             }
             else {
                 second_order_operator<cut_mesh_type> op(sys, wo.faces == "splitting");
@@ -275,50 +251,24 @@ wave_convergence(const simulation_options& geo, const wave_options& wo)
                 /* (K + M) solved by elimination of the cell unknowns, block
                  * diagonal (one block per cluster), then a factorization on
                  * the faces */
-                sparse<T> Att = sys.KTT + sys.M;
-                sparse<T> Ainv_tt = group_inverse(Att, sys.mass_groups);
-                sparse<T> AiKtf = Ainv_tt * sys.KTF;
-                sparse<T> Sf = sys.KFF - sys.KFT * AiKtf;
-                /* direct solver, or conjugate gradient when the faces are not
-                 * factorized (3D) */
-                bool ritz_cg = (wo.faces != "direct" && wo.faces != "ldlt");
-#ifdef HAVE_INTEL_MKL
-                Eigen::PardisoLLT<sparse<T>> ritz_solver;
-#else
-                Eigen::SimplicialLDLT<sparse<T>> ritz_solver;
-#endif
-                Eigen::ConjugateGradient<sparse<T>, Eigen::Lower|Eigen::Upper> ritz_cg_solver;
-                if (ritz_cg) {
-                    ritz_cg_solver.setTolerance(1e-13);
-                    ritz_cg_solver.setMaxIterations(50000);
-                    ritz_cg_solver.compute(Sf);
-                }
-                else {
-                    ritz_solver.compute(Sf);
-                    if (ritz_solver.info() != Eigen::Success)
-                        throw std::runtime_error("factorization of the condensed K + M failed");
-                }
+                typename wave_system<cut_mesh_type>::ritz_solver ritz_solver(sys, wo.faces != "direct" && wo.faces != "ldlt");
                 auto ritz = [&](T t) -> dvec<T> {
                     auto ftt = [&](const point_type& x) { return sol.ddphi(x, t); };
                     auto utt = [&](const point_type& x) -> vec { return sol.dv(x, t); };
-                    dvec<T> b = load(t) - sys.M * sys.project(ftt, utt, zero_v, zero_m)
+                    dvec<T> b = load(t) - sys.apply_M(sys.project(ftt, utt, zero_v, zero_m))
                               - sys.C * sys.project(p_at(t), v_at(t), zero_v, zero_m)
-                              + sys.M * sys.project(phi_at(t), u_at(t), zero_v, zero_m);
-                    dvec<T> Aib = Ainv_tt * b;
-                    dvec<T> rf = -(sys.KFT * Aib);
-                    dvec<T> xf = ritz_cg ? dvec<T>(ritz_cg_solver.solve(rf)) : dvec<T>(ritz_solver.solve(rf));
-                    return Aib - AiKtf * xf;
+                              + sys.apply_M(sys.project(phi_at(t), u_at(t), zero_v, zero_m));
+                    return ritz_solver.solve(b);
                 };
                 if (wo.scheme == "leapfrog") {
-                    sparse<T> A = sys.M + (0.5*dt) * sys.C;
-                    sparse<T> Ainv = group_inverse(A, coupled_groups(sys));
+                    typename wave_system<cut_mesh_type>::leapfrog_inverse Ainv(sys, dt);
                     dvec<T> x0 = ritz(0);
                     dvec<T> x1 = ritz(dt);
                     dvec<T> x2;
                     for (size_t n = 1; n <= N; n++) {
-                        dvec<T> rhs = sys.M * (2.0*x1 - x0) + (0.5*dt) * (sys.C * x0)
+                        dvec<T> rhs = sys.apply_M(2.0*x1 - x0) + (0.5*dt) * (sys.C * x0)
                                     + dt*dt * (load(n*dt) - op.stiffness(x1));
-                        x2 = Ainv * rhs;
+                        x2 = Ainv.apply(rhs);
                         x0 = x1;
                         x1 = x2;
                     }
@@ -333,7 +283,7 @@ wave_convergence(const simulation_options& geo, const wave_options& wo)
                     auto f = [&](T t, const dvec<T>& Y) -> dvec<T> {
                         dvec<T> R(2*NT);
                         R.head(NT) = Y.tail(NT);
-                        R.tail(NT) = op.Minv * (load(t) - op.stiffness(Y.head(NT)) - sys.C * Y.tail(NT));
+                        R.tail(NT) = op.minv(load(t) - op.stiffness(Y.head(NT)) - sys.C * Y.tail(NT));
                         return R;
                     };
                     dvec<T> Y(2*NT);

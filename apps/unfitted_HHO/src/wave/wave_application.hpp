@@ -188,14 +188,14 @@ wave_application(const simulation_options& geo, const wave_options& wo)
     sw.tic();
     if (wo.formulation == 1) {
         first_order_operator<cut_mesh_type> op(sys);
-        auto f = [&](T t, const dvec<T>& y) -> dvec<T> { return op.apply(y) + op.Minv*load(t); };
+        auto f = [&](T t, const dvec<T>& y) -> dvec<T> { return op.apply(y) + op.minv(load(t)); };
         dvec<T> y = dvec<T>::Zero(sys.NT);
         erk_tableau<T> tab(4);
         for (size_t n = 0; n < N; n++) {
             erk_step(tab, f, n*dt, dt, y);
             T t = (n+1)*dt;
             if (n % wo.energy_every == 0)
-                efs << t << " " << 0.5 * y.dot(sys.M * y) << std::endl;
+                efs << t << " " << 0.5 * y.dot(sys.apply_M(y)) << std::endl;
             while (next_snap < snaps.size() && t >= snaps[next_snap] - 0.5*dt) {
                 write_snapshot(sys, y, wo.grid, zplane, t, true, snap_name());
                 next_snap++;
@@ -204,17 +204,16 @@ wave_application(const simulation_options& geo, const wave_options& wo)
     }
     else {
         second_order_operator<cut_mesh_type> op(sys, wo.faces == "splitting");
-        sparse<T> A = sys.M + (0.5*dt) * sys.C;
-        sparse<T> Ainv = group_inverse(A, coupled_groups(sys));
+        typename wave_system<cut_mesh_type>::leapfrog_inverse Ainv(sys, dt);
         dvec<T> x0 = dvec<T>::Zero(sys.NT), x1 = x0, x2;
         for (size_t n = 1; n <= N; n++) {
             dvec<T> Sx = op.stiffness(x1);
-            dvec<T> rhs = sys.M * (2.0*x1 - x0) + (0.5*dt) * (sys.C * x0) + dt*dt * (load(n*dt) - Sx);
-            x2 = Ainv * rhs;
+            dvec<T> rhs = sys.apply_M(2.0*x1 - x0) + (0.5*dt) * (sys.C * x0) + dt*dt * (load(n*dt) - Sx);
+            x2 = Ainv.apply(rhs);
             T t = n*dt;
             if (n % wo.energy_every == 0) {
                 dvec<T> d = (x2 - x1) / dt;
-                efs << t + 0.5*dt << " " << 0.5 * d.dot(sys.M * d) + 0.5 * x2.dot(Sx) << std::endl;
+                efs << t + 0.5*dt << " " << 0.5 * d.dot(sys.apply_M(d)) + 0.5 * x2.dot(Sx) << std::endl;
             }
             while (next_snap < snaps.size() && t >= snaps[next_snap] - 0.5*dt) {
                 dvec<T> w = (x2 - x0) / (2.0*dt);   // time derivative at t_n: p = d_t phi, v = d_t u

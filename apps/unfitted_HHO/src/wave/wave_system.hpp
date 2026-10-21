@@ -69,6 +69,26 @@ group_inverse(const sparse<T>& A, const std::vector<std::vector<size_t>>& groups
     return R;
 }
 
+/* Diagonal blocks of A, the blocks being [off_p, off_p + len_p) (pieces of
+ * faces) */
+template<typename T>
+sparse<T>
+block_diagonal(const sparse<T>& A, const std::vector<size_t>& off, const std::vector<size_t>& len)
+{
+    std::vector<long> piece(A.rows(), -1);
+    for (size_t p = 0; p < off.size(); p++)
+        for (size_t i = 0; i < len[p]; i++)
+            piece[off[p] + i] = p;
+    std::vector<Eigen::Triplet<T>> tr;
+    for (int c = 0; c < A.outerSize(); c++)
+        for (typename sparse<T>::InnerIterator it(A, c); it; ++it)
+            if (piece[it.row()] == piece[it.col()])
+                tr.emplace_back(it.row(), it.col(), it.value());
+    sparse<T> D(A.rows(), A.cols());
+    D.setFromTriplets(tr.begin(), tr.end());
+    return D;
+}
+
 /* Contiguous blocks [off, off + len) as groups */
 inline std::vector<std::vector<size_t>>
 contiguous_groups(const std::vector<size_t>& off, const std::vector<size_t>& len)
@@ -141,7 +161,61 @@ public:
     {
         mat = opts.mat;
         first_order = (opts.formulation == 1);
+        classify();
         number();
+    }
+
+    /***********************************************************************/
+    /*                    CLASSES OF REGULAR ELEMENTS                       */
+    /***********************************************************************/
+
+    /* class of each element: the regular elements (one uncut cell, no
+     * extension) of the same shape and medium have the same local operators;
+     * -1 for the other elements (cut, agglomerated, extension) */
+    std::vector<long> cls;
+    size_t n_classes = 0;
+
+    static bool regular(const wave_element<Mesh>& E) {
+        return E.members.size() == 1 && E.cut_members.empty() && !E.ill_cut && E.partner < 0 && E.dependents.empty();
+    }
+
+    /* Classes of the regular elements (key: shape of the cell and of its
+     * faces, see uncut_cell_key, and medium), and reordering of the elements:
+     * the regular elements first, grouped by class, so that the unknowns of a
+     * class are contiguous */
+    void classify() {
+        std::map<std::vector<long long>, long> keys;
+        std::vector<long> c(elems.size(), -1);
+        for (size_t e = 0; e < elems.size(); e++) {
+            if (!regular(elems[e]))
+                continue;
+            std::vector<long long> key;
+            uncut_cell_key(msh, msh[elems[e].members[0]], T(0), key);
+            key.push_back(elems[e].med == medium::solid ? 1 : 0);
+            auto it = keys.emplace(key, long(keys.size())).first;
+            c[e] = it->second;
+        }
+        n_classes = keys.size();
+        std::vector<size_t> perm(elems.size());
+        std::iota(perm.begin(), perm.end(), 0);
+        auto rank = [&](size_t e) { return c[e] >= 0 ? c[e] : long(n_classes); };
+        std::stable_sort(perm.begin(), perm.end(), [&](size_t a, size_t b) { return rank(a) < rank(b); });
+        std::vector<long> inv(elems.size());
+        for (size_t i = 0; i < perm.size(); i++)
+            inv[perm[i]] = i;
+        std::vector<wave_element<Mesh>> sorted;
+        sorted.reserve(elems.size());
+        cls.assign(elems.size(), -1);
+        for (size_t i = 0; i < perm.size(); i++) {
+            sorted.push_back(std::move(elems[perm[i]]));
+            cls[i] = c[perm[i]];
+            auto& E = sorted.back();
+            if (E.partner >= 0)
+                E.partner = inv[E.partner];
+            for (auto& dep : E.dependents)
+                dep = inv[dep];
+        }
+        elems = std::move(sorted);
     }
 
     size_t ncomp(medium md) const { return md == medium::solid ? DIM : 1; }
@@ -234,20 +308,61 @@ public:
         return first_order ? -opts.eta_N : -opts.eta_N * (deg.kf + 1) * (deg.kf + 1);
     }
 
-    /* Assembly of all the matrices */
+    /* Local data shared by the regular elements of a class */
+    struct local_data {
+        dmat<T> M;          // cell mass [dual | primal cell]
+        dmat<T> K;          // first order: [dual | primal]; second order: reconstruction part [primal]
+        dmat<T> S_unit;     // second order: face mass (sigma*)
+        dmat<T> stab;       // second order: stabilization with the weight of the class
+        T       gstar = 0;
+    };
+
+    /* Matrix-free blocks of a class of regular elements, whose cell unknowns
+     * are [off, off + nc ne) (nc per element, contiguous) */
+    struct class_blocks {
+        size_t  e0 = 0, ne = 0, off = 0, nc = 0, nf = 0;
+        dmat<T> Ktt, Ktf, Kft, Mm, Mi;
+        dmat<T> D, E;            // first order: -Mi Ktt, -Mi Ktf
+        dmat<T> Ai;              // second order: (Ktt + M)^-1 (Ritz projection)
+        std::vector<long> face;  // global face unknown of the local face unknown i of the element j (ne x nf), -1: boundary
+    };
+    std::vector<class_blocks> classes;
+    size_t NT_reg = 0;           // cell unknowns of the regular elements in matrix-free mode: [0, NT_reg)
+    sparse<T> Minv_irr;          // inverse of the mass of the other elements
+    /* restrictions to the cell unknowns of the other elements [NT_reg, NT)
+     * (rows, or columns for KFT), so that the sparse products do not run over
+     * the whole vectors */
+    sparse<T> KTTi, KTFi, KFTi, Mi_, Minvi;
+
+    bool mf() const { return opts.matrix_free; }
+
+    /* Assembly of all the matrices. In matrix-free mode, the cell rows and
+     * columns of the regular elements are not assembled (KTT, KTF, KFT, M only
+     * hold the other elements), their local blocks being kept once per class;
+     * KFF is always complete. */
     void assemble() {
         std::vector<Eigen::Triplet<T>> tM, tTT, tTF, tFT, tFF, tC, tD;
-        std::vector<dmat<T>> A_rec(elems.size()), S_unit(elems.size()), S_crit(elems.size());
+        std::vector<std::shared_ptr<const dmat<T>>> A_rec(elems.size()), S_unit(elems.size());
+        std::vector<dmat<T>> S_crit(elems.size());
         std::vector<std::vector<long>> maps(elems.size()), pmaps(elems.size());
+        std::vector<std::shared_ptr<local_data>> cache(n_classes);
 
-        auto add = [&](const dmat<T>& L, const std::vector<long>& map, std::vector<Eigen::Triplet<T>>* tri_ff) {
+        /* faces_only: only the face rows and columns (regular elements in
+         * matrix-free mode) */
+        auto add = [&](const dmat<T>& L, const std::vector<long>& map, std::vector<Eigen::Triplet<T>>* tri_ff,
+                       bool faces_only = false) {
             for (Eigen::Index i = 0; i < L.rows(); i++) {
                 if (map[i] < 0)
+                    continue;
+                bool fi = size_t(map[i]) >= NT;
+                if (faces_only && !fi)
                     continue;
                 for (Eigen::Index j = 0; j < L.cols(); j++) {
                     if (map[j] < 0 || L(i,j) == T(0))
                         continue;
-                    bool fi = size_t(map[i]) >= NT, fj = size_t(map[j]) >= NT;
+                    bool fj = size_t(map[j]) >= NT;
+                    if (faces_only && !fj)
+                        continue;
                     if (!fi && !fj)      tTT.emplace_back(map[i], map[j], L(i,j));
                     else if (!fi && fj)  tTF.emplace_back(map[i], map[j] - NT, L(i,j));
                     else if (fi && !fj)  tFT.emplace_back(map[i] - NT, map[j], L(i,j));
@@ -278,83 +393,104 @@ public:
             local_operators<Mesh> lo(msh, E, deg, bopt);
             maps[e] = local_to_global(e, lo);
             size_t nd = lo.dual_size(), cs = lo.cell_size();
+            bool reg = cls[e] >= 0;
+            bool skip_cells = reg && mf();
+            std::shared_ptr<local_data> ld;
+            if (reg)
+                ld = cache[cls[e]];
 
-            /* reconstruction: own unknowns (cell only for an ill-cut subcell
-             * of the polynomial extension), then the dependent ill-cut
-             * subcells, whose faces are lifted with the extended test
-             * functions */
-            dmat<T> B0 = lo.reconstruction_rhs(!E.ill_cut);
-            std::vector<long> map = maps[e];
-            size_t cols = B0.cols();
-            std::vector<dmat<T>> Bd;
-            for (auto d : E.dependents) {
-                Bd.push_back(lo.dependent_reconstruction(elems[d]));
-                cols += Bd.back().cols();
-                map.insert(map.end(), pmaps[d].begin(), pmaps[d].end());
-            }
-            dmat<T> B(nd, cols);
-            B.leftCols(B0.cols()) = B0;
-            size_t c0 = B0.cols();
-            for (auto& b : Bd) {
-                B.block(0, c0, nd, b.cols()) = b;
-                c0 += b.cols();
-            }
-            size_t np = cols;   // primal columns
-
-            /* masses */
-            T cm = (E.med == medium::fluid) ? 1.0/mat.kappa() : mat.rho_s;
-            dmat<T> Mloc = dmat<T>::Zero(cell_len[e], cell_len[e]);
-            if (first_order)
-                Mloc.block(0, 0, nd, nd) = lo.dual_mass(&mat);
-            Mloc.block(dual_len[e], dual_len[e], cs, cs) = lo.cell_mass(cm);
-            std::vector<long> cmap(maps[e].begin(), maps[e].begin() + cell_len[e]);
-            add_mass(Mloc, cmap);
-
-            if (first_order) {
-                dmat<T> K = dmat<T>::Zero(nd + np, nd + np);
-                K.block(0, nd, nd, np) = -B;
-                K.block(nd, 0, np, nd) = B.transpose();
-                dmat<T> S = lo.stabilization(stab_weight(e));
-                K.block(nd, nd, S.rows(), S.cols()) += S;
-                add(K, map, &tFF);
-            }
-            else {
-                /* (c G, G) or (C E, E): B^T Mu^-1 W Mu^-1 B */
-                dmat<T> Mu = lo.dual_mass(nullptr);
-                dmat<T> W;
-                if (E.med == medium::fluid)
-                    W = Mu / mat.rho_f;
-                else
-                    W = 2.0*mat.mu()*Mu + mat.lambda()*lo.trace_mass(lo.scalar_mass(lo.db));
-                Eigen::LDLT<dmat<T>> ldlt(Mu);
-                dmat<T> G = ldlt.solve(B);
-                A_rec[e] = G.transpose() * W * G;
-                S_unit[e] = lo.face_mass();
-                /* face masses of the dependents, for gamma* */
-                S_crit[e] = dmat<T>::Zero(np, np);
-                S_crit[e].topLeftCorner(S_unit[e].rows(), S_unit[e].cols()) = S_unit[e];
-                size_t o = S_unit[e].rows();
+            /* local operators (once per class for the regular elements) */
+            if (!ld) {
+                ld = std::make_shared<local_data>();
+                /* reconstruction: own unknowns (cell only for an ill-cut subcell
+                 * of the polynomial extension), then the dependent ill-cut
+                 * subcells, whose faces are lifted with the extended test
+                 * functions */
+                dmat<T> B0 = lo.reconstruction_rhs(!E.ill_cut);
+                size_t cols = B0.cols();
+                std::vector<dmat<T>> Bd;
                 for (auto d : E.dependents) {
-                    local_operators<Mesh> ld(msh, elems[d], deg, bopt);
-                    dmat<T> Sd = ld.face_mass();
-                    S_crit[e].block(o, o, Sd.rows(), Sd.cols()) = Sd;
-                    o += Sd.rows();
+                    Bd.push_back(lo.dependent_reconstruction(elems[d]));
+                    cols += Bd.back().cols();
                 }
-                if (opts.split_dep > 0) {
-                    /* gamma* on the own faces only: the faces of the
-                     * dependent ill-cut subcells get their own block of D */
-                    dmat<T> So = dmat<T>::Zero(np, np);
-                    So.topLeftCorner(S_unit[e].rows(), S_unit[e].cols()) = S_unit[e];
-                    gamma_star[e] = critical_weight(e, A_rec[e], So, map);
+                dmat<T> B(nd, cols);
+                B.leftCols(B0.cols()) = B0;
+                size_t c0 = B0.cols();
+                for (auto& b : Bd) {
+                    B.block(0, c0, nd, b.cols()) = b;
+                    c0 += b.cols();
                 }
-                else
-                    gamma_star[e] = critical_weight(e, A_rec[e], S_crit[e], map);
+                T cm = (E.med == medium::fluid) ? 1.0/mat.kappa() : mat.rho_s;
+                ld->M = dmat<T>::Zero(cell_len[e], cell_len[e]);
+                if (first_order)
+                    ld->M.block(0, 0, nd, nd) = lo.dual_mass(&mat);
+                ld->M.block(dual_len[e], dual_len[e], cs, cs) = lo.cell_mass(cm);
+                if (first_order) {
+                    ld->K = dmat<T>::Zero(nd + cols, nd + cols);
+                    ld->K.block(0, nd, nd, cols) = -B;
+                    ld->K.block(nd, 0, cols, nd) = B.transpose();
+                    dmat<T> S = lo.stabilization(stab_weight(e));
+                    ld->K.block(nd, nd, S.rows(), S.cols()) += S;
+                }
+                else {
+                    /* (c G, G) or (C E, E): B^T Mu^-1 W Mu^-1 B */
+                    dmat<T> Mu = lo.dual_mass(nullptr);
+                    dmat<T> W;
+                    if (E.med == medium::fluid)
+                        W = Mu / mat.rho_f;
+                    else
+                        W = 2.0*mat.mu()*Mu + mat.lambda()*lo.trace_mass(lo.scalar_mass(lo.db));
+                    Eigen::LDLT<dmat<T>> ldlt(Mu);
+                    dmat<T> G = ldlt.solve(B);
+                    ld->K = G.transpose() * W * G;
+                    ld->S_unit = lo.face_mass();
+                }
+                if (reg)
+                    cache[cls[e]] = ld;
+            }
+
+            std::vector<long> cmap(maps[e].begin(), maps[e].begin() + cell_len[e]);
+            if (!skip_cells)
+                add_mass(ld->M, cmap);
+
+            std::vector<long> map = maps[e];
+            for (auto d : E.dependents)
+                map.insert(map.end(), pmaps[d].begin(), pmaps[d].end());
+
+            if (first_order)
+                add(ld->K, map, &tFF, skip_cells);
+            else {
+                A_rec[e] = std::shared_ptr<const dmat<T>>(ld, &ld->K);
+                S_unit[e] = std::shared_ptr<const dmat<T>>(ld, &ld->S_unit);
+                size_t np = ld->K.rows();
+                if (reg && ld->gstar > 0)
+                    gamma_star[e] = ld->gstar;
+                else {
+                    /* face masses of the dependents, for gamma* */
+                    S_crit[e] = dmat<T>::Zero(np, np);
+                    S_crit[e].topLeftCorner(ld->S_unit.rows(), ld->S_unit.cols()) = ld->S_unit;
+                    size_t o = ld->S_unit.rows();
+                    if (opts.split_dep <= 0)
+                        for (auto d : E.dependents) {
+                            local_operators<Mesh> lod(msh, elems[d], deg, bopt);
+                            dmat<T> Sd = lod.face_mass();
+                            S_crit[e].block(o, o, Sd.rows(), Sd.cols()) = Sd;
+                            o += Sd.rows();
+                        }
+                    /* with split_dep, gamma* on the own faces only: the faces
+                     * of the dependent ill-cut subcells get their own block of D */
+                    gamma_star[e] = critical_weight(e, ld->K, S_crit[e], map);
+                    S_crit[e].resize(0, 0);
+                    if (reg)
+                        ld->gstar = gamma_star[e];
+                }
                 maps[e] = map;
             }
 
             /* polynomial extension: s^N and mass stabilization on T^i */
             for (auto d : E.dependents) {
                 const auto& S = elems[d];
+                T cm = (E.med == medium::fluid) ? 1.0/mat.kappa() : mat.rho_s;
                 disk::cut_scalar_basis<Mesh> cbS(S.frame, deg.kc);
                 dmat<T> I = dmat<T>::Identity(lo.ncomp(), lo.ncomp());
                 dmat<T> R = local_operators<Mesh>::kron(lo.extension_scalar_penalty(lo.cb, cbS), I);
@@ -391,13 +527,29 @@ public:
                 if (elems[e].ill_cut && opts.gamma_factor > 0 && opts.gamma_local)
                     gamma_elem[e] = gamma_elem[elems[e].partner];
             for (size_t e = 0; e < elems.size(); e++) {
-                local_operators<Mesh> lo(msh, elems[e], deg, bopt);
+                bool reg = cls[e] >= 0;
+                bool skip_cells = reg && mf();
+                auto own = primal_map(e);
                 T w = stab_weight(e);
-                add(A_rec[e], maps[e], &tFF);
-                auto own = local_to_global(e, lo);
-                add(lo.stabilization(w), own, &tFF);
+                add(*A_rec[e], maps[e], &tFF, skip_cells);
+                std::shared_ptr<local_data> ld = reg ? cache[cls[e]] : nullptr;
+                dmat<T> stab_irr;
+                const dmat<T>* stab;
+                if (reg) {
+                    if (ld->stab.size() == 0) {
+                        local_operators<Mesh> lo(msh, elems[e], deg, bopt);
+                        ld->stab = lo.stabilization(w);
+                    }
+                    stab = &ld->stab;
+                }
+                else {
+                    local_operators<Mesh> lo(msh, elems[e], deg, bopt);
+                    stab_irr = lo.stabilization(w);
+                    stab = &stab_irr;
+                }
+                add(*stab, own, &tFF, skip_cells);
                 /* block-diagonal face part gamma sigma* */
-                add(w * S_unit[e], own, &tD);
+                add(w * (*S_unit[e]), own, &tD);
             }
             std::cout << "         gamma*: max " << gmax << ", gamma: "
                       << *std::min_element(gamma_elem.begin(), gamma_elem.end()) << " .. "
@@ -452,9 +604,326 @@ public:
         KFF.resize(NF, NF);   KFF.setFromTriplets(tFF.begin(), tFF.end());
         C.resize(NT, NT);     C.setFromTriplets(tC.begin(), tC.end());
         DFF.resize(NF, NF);   DFF.setFromTriplets(tD.begin(), tD.end());
+        tM.clear(); tTT.clear(); tTF.clear(); tFT.clear(); tFF.clear(); tC.clear(); tD.clear();
+
+        /* matrix-free blocks of the classes */
+        classes.clear();
+        NT_reg = 0;
+        if (mf()) {
+            size_t e = 0;
+            while (e < elems.size() && cls[e] >= 0) {
+                class_blocks cb;
+                cb.e0 = e;
+                cb.off = cell_off[e];
+                cb.nc = cell_len[e];
+                const auto& ld = *cache[cls[e]];
+                dmat<T> K = ld.K;
+                if (!first_order)
+                    K += ld.stab;
+                size_t nloc = K.rows();
+                size_t nr = first_order ? cb.nc : cb.nc - dual_len[e];   // rows of the cell unknowns in K
+                cb.nf = nloc - nr;
+                /* second order: K has the primal unknowns only, as the cell block */
+                cb.Ktt = K.topLeftCorner(nr, nr);
+                cb.Ktf = K.topRightCorner(nr, cb.nf);
+                cb.Kft = K.bottomLeftCorner(cb.nf, nr);
+                cb.Mm  = ld.M;
+                cb.Mi  = ld.M.inverse();
+                if (first_order) {
+                    cb.D = -cb.Mi * cb.Ktt;
+                    cb.E = -cb.Mi * cb.Ktf;
+                }
+                else
+                    cb.Ai = (cb.Ktt + cb.Mm).inverse();
+                long c = cls[e];
+                while (e < elems.size() && cls[e] == c) {
+                    auto m = maps[e];
+                    for (size_t i = 0; i < cb.nf; i++) {
+                        long g = m[cb.nc + i];
+                        cb.face.push_back(g < 0 ? -1 : g - long(NT));
+                    }
+                    cb.ne++;
+                    e++;
+                }
+                NT_reg = cell_off[e - 1] + cell_len[e - 1];
+                classes.push_back(std::move(cb));
+            }
+            /* inverse of the mass of the other elements */
+            std::vector<std::vector<size_t>> irr;
+            for (auto& g : mass_groups)
+                if (g.front() >= NT_reg)
+                    irr.push_back(g);
+            Minv_irr = group_inverse(M, irr);
+            size_t ni = NT - NT_reg;
+            KTTi  = KTT.bottomRightCorner(ni, ni);
+            KTFi  = KTF.bottomRows(ni);
+            KFTi  = KFT.rightCols(ni);
+            Mi_   = M.bottomRightCorner(ni, ni);
+            Minvi = Minv_irr.bottomRightCorner(ni, ni);
+            size_t nreg = 0;
+            for (auto& cb : classes)
+                nreg += cb.ne;
+            std::cout << "         matrix-free: " << classes.size() << " classes of regular elements (" << nreg
+                      << " of " << elems.size() << " elements)" << std::endl;
+        }
+        else
+            Minv_irr = group_inverse(M, mass_groups);
 
         build_element_quadratures();
     }
+
+    /***********************************************************************/
+    /*        PRODUCTS (MATRIX-FREE FOR THE REGULAR ELEMENTS)              */
+    /***********************************************************************/
+
+    using cmap_t = Eigen::Map<const dmat<T>>;
+    using map_t  = Eigen::Map<dmat<T>>;
+
+    /* gather the face unknowns y of the elements of a class: nf x ne */
+    dmat<T> gather_faces(const class_blocks& cb, const dvec<T>& y) const {
+        dmat<T> Y(cb.nf, cb.ne);
+        for (size_t j = 0; j < cb.ne; j++)
+            for (size_t i = 0; i < cb.nf; i++) {
+                long g = cb.face[j*cb.nf + i];
+                Y(i, j) = g < 0 ? T(0) : y(g);
+            }
+        return Y;
+    }
+
+    void scatter_faces(const class_blocks& cb, const dmat<T>& Y, dvec<T>& y) const {
+        for (size_t j = 0; j < cb.ne; j++)
+            for (size_t i = 0; i < cb.nf; i++) {
+                long g = cb.face[j*cb.nf + i];
+                if (g >= 0)
+                    y(g) += Y(i, j);
+            }
+    }
+
+    /* rows of the cell unknowns of K in the cell unknowns (second order: no
+     * dual unknowns) */
+    size_t class_rows(const class_blocks& cb) const { return cb.Ktt.rows(); }
+
+    size_t ni() const { return NT - NT_reg; }
+
+    dvec<T> apply_KFT(const dvec<T>& x) const {
+        if (!mf())
+            return KFT * x;
+        dvec<T> r = KFTi * x.tail(ni());
+        for (auto& cb : classes) {
+            cmap_t X(x.data() + cb.off, cb.nc, cb.ne);
+            dmat<T> Y = cb.Kft * X;
+            scatter_faces(cb, Y, r);
+        }
+        return r;
+    }
+
+    dvec<T> apply_KTF(const dvec<T>& y) const {
+        if (!mf())
+            return KTF * y;
+        dvec<T> r(NT);
+        r.tail(ni()) = KTFi * y;
+        for (auto& cb : classes) {
+            map_t R(r.data() + cb.off, cb.nc, cb.ne);
+            R.noalias() = cb.Ktf * gather_faces(cb, y);
+        }
+        return r;
+    }
+
+    dvec<T> apply_KTT(const dvec<T>& x) const {
+        if (!mf())
+            return KTT * x;
+        dvec<T> r(NT);
+        r.tail(ni()) = KTTi * x.tail(ni());
+        for (auto& cb : classes) {
+            cmap_t X(x.data() + cb.off, cb.nc, cb.ne);
+            map_t R(r.data() + cb.off, cb.nc, cb.ne);
+            R.noalias() = cb.Ktt * X;
+        }
+        return r;
+    }
+
+    dvec<T> apply_M(const dvec<T>& x) const {
+        if (!mf())
+            return M * x;
+        dvec<T> r(NT);
+        r.tail(ni()) = Mi_ * x.tail(ni());
+        for (auto& cb : classes) {
+            cmap_t X(x.data() + cb.off, cb.nc, cb.ne);
+            map_t R(r.data() + cb.off, cb.nc, cb.ne);
+            R.noalias() = cb.Mm * X;
+        }
+        return r;
+    }
+
+    dvec<T> apply_Minv(const dvec<T>& x) const {
+        if (!mf())
+            return Minv_irr * x;
+        dvec<T> r(NT);
+        r.tail(ni()) = Minvi * x.tail(ni());
+        for (auto& cb : classes) {
+            cmap_t X(x.data() + cb.off, cb.nc, cb.ne);
+            map_t R(r.data() + cb.off, cb.nc, cb.ne);
+            R.noalias() = cb.Mi * X;
+        }
+        return r;
+    }
+
+    /* first order: B x = -M^-1 (KTT x - KTF y), y = KFF^-1 KFT x the face
+     * unknowns (given); fused blocks D, E for the regular elements */
+    dvec<T> apply_B(const dvec<T>& x, const dvec<T>& y) const {
+        if (!mf())
+            return -(Minv_irr * (KTT * x - KTF * y));
+        dvec<T> r(NT);
+        r.tail(ni()) = -(Minvi * (KTTi * x.tail(ni()) - KTFi * y));
+        for (auto& cb : classes) {
+            cmap_t X(x.data() + cb.off, cb.nc, cb.ne);
+            map_t R(r.data() + cb.off, cb.nc, cb.ne);
+            R.noalias() = cb.D * X;
+            R.noalias() -= cb.E * gather_faces(cb, y);
+        }
+        return r;
+    }
+
+    /* Groups of the cell unknowns coupled by M + dt/2 C or by the mass:
+     * elements connected through the interface pieces of their cut cells
+     * and the clusters of the polynomial extension; in matrix-free mode, the
+     * regular elements (single elements) are left out */
+    std::vector<std::vector<size_t>> coupled_groups() const {
+        std::vector<size_t> parent(elems.size());
+        std::iota(parent.begin(), parent.end(), 0);
+        std::function<size_t(size_t)> find = [&](size_t c) { return parent[c] == c ? c : parent[c] = find(parent[c]); };
+        for (auto& iq : iquad)
+            parent[find(iq.es)] = find(iq.ef);
+        for (size_t e = 0; e < elems.size(); e++)
+            if (elems[e].partner >= 0)
+                parent[find(e)] = find(elems[e].partner);
+        std::map<size_t, std::vector<size_t>> comp;
+        for (size_t e = 0; e < elems.size(); e++) {
+            if (mf() && cls[e] >= 0)
+                continue;
+            for (size_t i = 0; i < cell_len[e]; i++)
+                comp[find(e)].push_back(cell_off[e] + i);
+        }
+        std::vector<std::vector<size_t>> ret;
+        for (auto& c : comp)
+            ret.push_back(std::move(c.second));
+        return ret;
+    }
+
+    /* (M + dt/2 C)^-1 of the leapfrog scheme */
+    struct leapfrog_inverse {
+        const wave_system& sys;
+        sparse<T> Ainv;
+        leapfrog_inverse(const wave_system& s, T dt) : sys(s) {
+            sparse<T> A = sys.M + (0.5*dt) * sys.C;
+            Ainv = group_inverse(A, sys.coupled_groups());
+        }
+        dvec<T> apply(const dvec<T>& r) const {
+            dvec<T> x = Ainv * r;
+            for (auto& cb : sys.classes) {
+                cmap_t R(r.data() + cb.off, cb.nc, cb.ne);
+                map_t X(x.data() + cb.off, cb.nc, cb.ne);
+                X.noalias() = cb.Mi * R;
+            }
+            return x;
+        }
+    };
+
+    /* Solver of (K + M) [x; xf] = [b; 0] (Ritz projection with mass shift),
+     * by elimination of the cell unknowns: direct on the faces, or
+     * preconditioned conjugate gradient (matrix-free mode or iterative face
+     * solvers) */
+    struct ritz_solver {
+        const wave_system& sys;
+        sparse<T> Ainv_irr, AiKtf, Pinv;
+        bool iterative;
+#ifdef HAVE_INTEL_MKL
+        Eigen::PardisoLLT<sparse<T>> direct;
+#else
+        Eigen::SimplicialLDLT<sparse<T>> direct;
+#endif
+        ritz_solver(const wave_system& s, bool iter) : sys(s), iterative(iter) {
+            sparse<T> Att = sys.KTT + sys.M;
+            std::vector<std::vector<size_t>> irr;
+            for (auto& g : sys.mass_groups)
+                if (g.front() >= sys.NT_reg)
+                    irr.push_back(g);
+            Ainv_irr = group_inverse(Att, irr);
+            if (iterative)
+                Pinv = group_inverse(block_diagonal(sys.KFF, sys.piece_off, sys.piece_len),
+                                     contiguous_groups(sys.piece_off, sys.piece_len));
+            else {
+                AiKtf = Ainv_irr * sys.KTF;
+                sparse<T> Sf = sys.KFF - sys.KFT * AiKtf;
+                /* regular elements: local condensation - Kft (Ktt + M)^-1 Ktf */
+                std::vector<Eigen::Triplet<T>> tr;
+                for (auto& cb : sys.classes) {
+                    dmat<T> L = cb.Kft * cb.Ai * cb.Ktf;
+                    for (size_t j = 0; j < cb.ne; j++)
+                        for (size_t a = 0; a < cb.nf; a++) {
+                            long ga = cb.face[j*cb.nf + a];
+                            if (ga < 0)
+                                continue;
+                            for (size_t b = 0; b < cb.nf; b++) {
+                                long gb = cb.face[j*cb.nf + b];
+                                if (gb >= 0 && L(a,b) != T(0))
+                                    tr.emplace_back(ga, gb, -L(a,b));
+                            }
+                        }
+                }
+                if (!tr.empty()) {
+                    sparse<T> Sr(sys.NF, sys.NF);
+                    Sr.setFromTriplets(tr.begin(), tr.end());
+                    Sf += Sr;
+                }
+                direct.compute(Sf);
+                if (direct.info() != Eigen::Success)
+                    throw std::runtime_error("factorization of the condensed K + M failed");
+            }
+        }
+        dvec<T> Ainv(const dvec<T>& r) const {
+            dvec<T> x = Ainv_irr * r;
+            for (auto& cb : sys.classes) {
+                cmap_t R(r.data() + cb.off, cb.nc, cb.ne);
+                map_t X(x.data() + cb.off, cb.nc, cb.ne);
+                X.noalias() = cb.Ai * R;
+            }
+            return x;
+        }
+        dvec<T> solve(const dvec<T>& b) const {
+            dvec<T> Aib = Ainv(b);
+            dvec<T> rf = -sys.apply_KFT(Aib);
+            dvec<T> xf;
+            if (iterative) {
+                xf = dvec<T>::Zero(sys.NF);
+                auto Sf = [&](const dvec<T>& y) -> dvec<T> { return sys.KFF * y - sys.apply_KFT(Ainv(sys.apply_KTF(y))); };
+                pcg_solve(Sf, [&](const dvec<T>& v) -> dvec<T> { return Pinv * v; }, rf, xf);
+            }
+            else
+                xf = direct.solve(rf);
+            return Aib - Ainv(sys.apply_KTF(xf));
+        }
+        template<typename A, typename P>
+        static void pcg_solve(const A& apply, const P& precond, const dvec<T>& b, dvec<T>& x) {
+            dvec<T> r = b - apply(x), z = precond(r), p = z;
+            T rz = r.dot(z), bn = b.norm();
+            if (bn == T(0))
+                return;
+            for (size_t it = 0; it < 50000; it++) {
+                dvec<T> q = apply(p);
+                T alpha = rz / p.dot(q);
+                x += alpha * p;
+                r -= alpha * q;
+                if (r.norm() <= T(1e-14) * bn)
+                    return;
+                z = precond(r);
+                T rz1 = r.dot(z);
+                p = z + (rz1 / rz) * p;
+                rz = rz1;
+            }
+        }
+    };
+
 
     /* Largest eigenvalue mu of A_rec,FF x = mu (c/h) sigma*_FF x on the
      * face unknowns of the local map (those with sigma* > 0): the splitting
@@ -462,7 +931,7 @@ public:
     T critical_weight(size_t e, const dmat<T>& A, const dmat<T>& S, const std::vector<long>& map) const {
         std::vector<size_t> idx;
         for (size_t i = 0; i < map.size(); i++)
-            if (map[i] >= long(NT) && S(i,i) > T(0))
+            if ((map[i] >= long(NT) || map[i] < 0) && S(i,i) > T(0))   // faces, also on the boundary
                 idx.push_back(i);
         if (idx.empty())
             return 0;

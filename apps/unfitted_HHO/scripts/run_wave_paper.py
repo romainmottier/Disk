@@ -2,8 +2,11 @@
 """Campaigns of the preprint on unfitted HHO methods for elasto-acoustic waves
 (unfitted_wave): convergence in 2D and 3D, CFL study, energy, application.
 
-usage: run_wave_paper.py BINARY OUTDIR [--groups conv2d,conv2dfe,conv3d,cfl,energy,app]
-                         [--jobs 20] [--mem 70] [--list]
+usage: run_wave_paper.py BINARY OUTDIR [--groups ...] [--jobs 20] [--mem 48]
+                         [--threads 22] [--list]
+
+Launch it outside the editor's process tree (it must survive a restart of the
+editor), e.g. systemd-run --user --unit=wave-paper python3 run_wave_paper.py ...
 
 Each job runs in OUTDIR/<group>/<name> (args.txt, out.txt and the files
 written by unfitted_wave). A job is skipped when it completed with the same
@@ -33,10 +36,10 @@ def method_args(m, eta_m=ETA_M):
 def jobs():
     J = []
 
-    def add(group, name, args, mem=None):
+    def add(group, name, args, mem=None, thr=1):
         if mem is None:
             mem = 0.6 if group == 'cfl' else 2.0   # measured: CFL jobs (N = 40) below 0.5 GB
-        J.append((group, name, args, mem))
+        J.append((group, name, args, mem, thr))
 
     # description of a cut mesh (figure)
     for m in ('agglo', 'ext'):
@@ -50,7 +53,7 @@ def jobs():
                 mem = 4.0 if k >= 3 else 2.0
                 add('conv2d', f'f{f}_{m}_k{k}',
                     f'-M 0 -i 0 -K {k} -k {k} -L 0 -l 4 --formulation {f} {method_args(m)} '
-                    f'--scheme erk4 --cfl {cfl}', mem)
+                    f'--scheme erk4 --cfl {cfl}', mem, 4 if k >= 3 else 1)
 
     # 2D convergence on triangles (right triangles of the squares)
     for f in (1, 2):
@@ -70,7 +73,8 @@ def jobs():
             sd = ' --split-dep 2' if m == 'ext' else ''
             add('conv2dfe', f'f2_{m}_k{k}',
                 f'-M 0 -i 0 -K {k} -k {k} -L 0 -l 4 --formulation 2 {method_args(m)} --scheme erk4 '
-                f'--faces splitting --gamma-factor 3 --gamma-local 1{sd} --cfl {CFLFE[k]}', 4.0 if k >= 3 else 2.0)
+                f'--faces splitting --gamma-factor 3 --gamma-local 1{sd} --cfl {CFLFE[k]}', 4.0 if k >= 3 else 2.0,
+                4 if k >= 3 else 1)
 
     # 3D convergence: sphere, hexahedra N^3 and tetrahedra 6 N^3 (one job per
     # mesh; meshes chosen so that every cell is cut once, without local
@@ -86,7 +90,7 @@ def jobs():
                         faces = ' --faces cg' if f == 2 else ''
                         add('conv3d', f'M{M}_f{f}_{m}_k{k}_N{N:02d}',
                             f'-M {M} -i 0 -N {N} -L 0 -l 0 -K {k} -k {k} --formulation {f} {method_args(m)} '
-                            f'--scheme erk4 --cfl {cfl}{faces}', mem)
+                            f'--scheme erk4 --cfl {cfl}{faces}', mem, 4 if mem > 3 else 1)
 
     # CFL study: circle of radius R swept over one cell of the mesh N = 40,
     # all the degrees in each job (no time integration)
@@ -134,14 +138,14 @@ def jobs():
     snaps = '0.15,0.3,0.45,0.6,0.75,0.9'
     add('app', 'f1_agglo_k3',
         f'--test 1 -M 0 -i 1 -R 0.25 -N 20 -k 3 -l 3 --formulation 1 --method agglo {MAT_APP} '
-        f'--src 0.5,0.12 --src-width 0.012 --f0 15 --tf 0.9 --cfl 0.035 --snapshots {snaps} --grid 1000', 2.0)
+        f'--src 0.5,0.12 --src-width 0.012 --f0 15 --tf 0.9 --cfl 0.035 --snapshots {snaps} --grid 1000', 2.0, 4)
     add('app', 'f2_agglo_k3',
         f'--test 1 -M 0 -i 1 -R 0.25 -N 20 -k 3 -l 3 --formulation 2 --method agglo --scheme leapfrog {MAT_APP} '
-        f'--src 0.5,0.12 --src-width 0.012 --f0 15 --tf 0.9 --cfl 0.018 --snapshots {snaps} --grid 1000', 3.0)
+        f'--src 0.5,0.12 --src-width 0.012 --f0 15 --tf 0.9 --cfl 0.018 --snapshots {snaps} --grid 1000', 3.0, 4)
     return J
 
 
-def run(J, binary, outdir, nmax, mem_budget):
+def run(J, binary, outdir, nmax, mem_budget, thr_budget=22):
     done = {}
     for g in set(j[0] for j in J):
         p = os.path.join(outdir, g, 'done.txt')
@@ -151,20 +155,20 @@ def run(J, binary, outdir, nmax, mem_budget):
                 if len(t) >= 3 and t[1] == 'exit' and t[2] == '0':
                     done[(g, t[0])] = True
     todo = []
-    for g, name, args, mem in J:
+    for g, name, args, mem, thr in J:
         d = os.path.join(outdir, g, name)
         old = os.path.join(d, 'args.txt')
         same = os.path.exists(old) and open(old).read().strip() == args.strip()
         if done.get((g, name)) and same:
             continue
-        todo.append((g, name, args, mem))
+        todo.append((g, name, args, mem, thr))
     todo.sort(key=lambda j: -j[3])
     print(f'{len(todo)} jobs to run', flush=True)
-    running, used = {}, 0.0
+    running, used, used_thr = {}, 0.0, 0
     while todo or running:
         for j in list(todo):
-            g, name, args, mem = j
-            if running and (len(running) >= nmax or used + mem > mem_budget):
+            g, name, args, mem, thr = j
+            if running and (len(running) >= nmax or used + mem > mem_budget or used_thr + thr > thr_budget):
                 continue
             d = os.path.join(outdir, g, name)
             os.makedirs(d, exist_ok=True)
@@ -172,18 +176,20 @@ def run(J, binary, outdir, nmax, mem_budget):
                 if os.path.exists(os.path.join(d, fn)):
                     os.remove(os.path.join(d, fn))
             open(os.path.join(d, 'args.txt'), 'w').write(args + '\n')
-            env = dict(os.environ, LC_ALL='C', OMP_NUM_THREADS='1', MKL_NUM_THREADS='1')
+            env = dict(os.environ, LC_ALL='C', OMP_NUM_THREADS=str(thr), MKL_NUM_THREADS=str(thr))
             p = subprocess.Popen([binary] + args.split(), cwd=d, env=env,
                                  stdout=open(os.path.join(d, 'out.txt'), 'w'), stderr=subprocess.STDOUT)
             running[p] = (j, time.time())
             used += mem
+            used_thr += thr
             todo.remove(j)
         time.sleep(2)
         for p in list(running):
             if p.poll() is None:
                 continue
-            (g, name, args, mem), t0 = running.pop(p)
+            (g, name, args, mem, thr), t0 = running.pop(p)
             used -= mem
+            used_thr -= thr
             with open(os.path.join(outdir, g, 'done.txt'), 'a') as f:
                 f.write(f'{name} exit {p.returncode} {time.time() - t0:.0f}s\n')
             print(f'{g}/{name}: exit {p.returncode} ({time.time() - t0:.0f} s), {len(todo)} to start', flush=True)
@@ -195,13 +201,14 @@ if __name__ == '__main__':
     ap.add_argument('outdir')
     ap.add_argument('--groups', default='mesh,conv2d,conv2dtri,conv2dfe,conv3d,cfl,energy,app')
     ap.add_argument('--jobs', type=int, default=20)
-    ap.add_argument('--mem', type=float, default=70.0)
+    ap.add_argument('--mem', type=float, default=48.0)
+    ap.add_argument('--threads', type=int, default=22)
     ap.add_argument('--list', action='store_true')
     a = ap.parse_args()
     groups = a.groups.split(',')
     J = [j for j in jobs() if j[0] in groups]
     if a.list:
         for j in J:
-            print(j[0], j[1], j[2], f'{j[3]:.1f} GB')
+            print(j[0], j[1], j[2], f'{j[3]:.1f} GB', f'{j[4]} thr')
     else:
-        run(J, os.path.abspath(a.binary), os.path.abspath(a.outdir), a.jobs, a.mem)
+        run(J, os.path.abspath(a.binary), os.path.abspath(a.outdir), a.jobs, a.mem, a.threads)

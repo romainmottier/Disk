@@ -31,4 +31,10 @@ add_executable(unfitted_wave src/wave/unfitted_wave.cpp
                src/wave/run_wave_hexahedra.cpp src/wave/run_wave_tetrahedra.cpp src/wave/run_wave_polyhedra.cpp
                src/common/hexagon_mesh.cpp)
 target_link_libraries(unfitted_wave ${LINK_LIBS})
+# OpenMP: multithreaded block products of the matrix-free mode (Eigen), set
+# by OMP_NUM_THREADS
+find_package(OpenMP COMPONENTS CXX)
+if (OpenMP_CXX_FOUND)
+    target_link_libraries(unfitted_wave OpenMP::OpenMP_CXX)
+endif()
 install(TARGETS unfitted_wave RUNTIME DESTINATION bin)

@@ -70,6 +70,7 @@ int main(int argc, char** argv)
         {"energy-every",required_argument, nullptr, 1033},
         {"split-dep",   required_argument, nullptr, 1034},
         {"dump",        required_argument, nullptr, 1035},
+        {"matrix-free", required_argument, nullptr, 1036},
         {nullptr, 0, nullptr, 0}
     };
 
@@ -136,6 +137,7 @@ int main(int argc, char** argv)
             case 1033: wo.energy_every = std::max(1, std::atoi(optarg)); break;
             case 1034: wo.split_dep = std::atof(optarg); break;
             case 1035: wo.dump = std::atoi(optarg) != 0; break;
+            case 1036: wo.matrix_free = std::atoi(optarg) != 0; break;
             default:
                 std::cout << "wrong arguments" << std::endl;
                 return 1;
