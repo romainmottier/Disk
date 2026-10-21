@@ -105,6 +105,7 @@ wave_convergence(const simulation_options& geo, const wave_options& wo)
     mt.rho_f = wo.mat.rho_f; mt.c_f = wo.mat.c_f; mt.rho_s = wo.mat.rho_s; mt.cp = wo.mat.cp; mt.cs = wo.mat.cs;
     manufactured_solution<T, DIM> sol(mt);
     sol.polynomial = wo.time_poly;
+    sol.zero_start = wo.time_zero;
 
     std::cout << "    Formulation " << wo.formulation << ", method "
               << (wo.method == 0 ? "cell agglomeration" : wo.method == 1 ? "polynomial extension" : "none")
@@ -253,8 +254,14 @@ wave_convergence(const simulation_options& geo, const wave_options& wo)
                 /* initial data first, the factorization of the Ritz projection
                  * being released before that of the faces (peak memory) */
                 dvec<T> ritz0, ritz1;
-                {
-                    typename wave_system<cut_mesh_type>::ritz_solver ritz_solver(sys, wo.faces != "direct" && wo.faces != "ldlt");
+                if (wo.init == "l2") {
+                    /* L2 projections (local) */
+                    ritz0 = sys.project(phi_at(0), u_at(0), zero_v, zero_m);
+                    if (wo.scheme == "leapfrog")
+                        ritz1 = sys.project(phi_at(dt), u_at(dt), zero_v, zero_m);
+                }
+                else {
+                    typename wave_system<cut_mesh_type>::ritz_solver ritz_solver(sys, wo.faces == "cg" || wo.faces == "pcg");
                     auto ritz = [&](T t) -> dvec<T> {
                         auto ftt = [&](const point_type& x) { return sol.ddphi(x, t); };
                         auto utt = [&](const point_type& x) -> vec { return sol.dv(x, t); };

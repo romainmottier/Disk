@@ -77,6 +77,8 @@ struct wave_options {
     bool        matrix_free = true; // local blocks of the regular elements kept once per class, products by blocks
     bool        dump = false;       // write the description of the elements (2D, elements_l<level>.txt)
     bool        time_poly = true;   // manufactured solution polynomial (true) or sinusoidal in time
+    bool        time_zero = true;   // manufactured solution vanishing with its time derivative at t = 0
+    std::string init = "l2";        // second order: initial data by the L2 (local) or Ritz (global) projection
     materials<double> mat;
     size_t      cfl_study = 0;      // 1: estimate the spectral radius of the evolution operator
     bool        energy = false;     // print the energy history
@@ -166,12 +168,18 @@ struct manufactured_solution {
      * field nor time derivative vanishes at t = 0 or at the usual final times */
     bool polynomial = true;
     T omega = M_PI, tha = 0.3, thb = 0.7;
-    T a_(T t)   const { return polynomial ? 1 + t + t*t : std::cos(omega*t + tha); }
-    T da_(T t)  const { return polynomial ? 1 + 2*t     : -omega*std::sin(omega*t + tha); }
-    T dda_(T t) const { return polynomial ? T(2)        : -omega*omega*std::cos(omega*t + tha); }
-    T b_(T t)   const { return polynomial ? 1 - t + t*t : std::sin(omega*t + thb); }
-    T db_(T t)  const { return polynomial ? -1 + 2*t    : omega*std::cos(omega*t + thb); }
-    T ddb_(T t) const { return polynomial ? T(2)        : -omega*omega*std::sin(omega*t + thb); }
+    /* zero_start: a(t) = t^2 + t^3, b(t) = t^2 - t^3/2: the fields and
+     * their first time derivatives vanish at t = 0, so that the initial data
+     * are zero (any projection is exact) and the source starts smoothly,
+     * which does not excite the high-frequency modes of the conservative
+     * schemes */
+    bool zero_start = false;
+    T a_(T t)   const { return zero_start ? t*t + t*t*t : polynomial ? 1 + t + t*t : std::cos(omega*t + tha); }
+    T da_(T t)  const { return zero_start ? 2*t + 3*t*t : polynomial ? 1 + 2*t     : -omega*std::sin(omega*t + tha); }
+    T dda_(T t) const { return zero_start ? 2 + 6*t     : polynomial ? T(2)        : -omega*omega*std::cos(omega*t + tha); }
+    T b_(T t)   const { return zero_start ? t*t - 0.5*t*t*t : polynomial ? 1 - t + t*t : std::sin(omega*t + thb); }
+    T db_(T t)  const { return zero_start ? 2*t - 1.5*t*t    : polynomial ? -1 + 2*t    : omega*std::cos(omega*t + thb); }
+    T ddb_(T t) const { return zero_start ? 2 - 3*t          : polynomial ? T(2)        : -omega*omega*std::sin(omega*t + thb); }
 
     /* The loads are linear in (a, a', a'', b, b', b''): with unit = i >= 0,
      * these coefficients are the i-th unit vector, which gives the spatial

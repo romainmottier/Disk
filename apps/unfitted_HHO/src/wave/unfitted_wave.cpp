@@ -12,7 +12,7 @@
  * --tf, --cfl, --steps, --scheme erk1..erk4|leapfrog, --faces direct|splitting,
  * --eta-f, --eta-s, --stab-h, --gamma, --gamma-factor, --gamma-local,
  * --eta-N, --eta-M (polynomial extension: weights of s^N and of the mass
- * stabilization), --rho-f, --c-f, --rho-s, --cp, --cs, --energy, --time poly|sin (time
+ * stabilization), --rho-f, --c-f, --rho-s, --cp, --cs, --energy, --time poly|zero|sin (time
  * dependence of the manufactured solution), --cfl-study 1,
  * --test 1 (application: Ricker source in the fluid, --src x,y[,z], --f0,
  * --t0, --src-width, --snapshots t1,t2,..., --grid n, --energy-every n).
@@ -71,6 +71,7 @@ int main(int argc, char** argv)
         {"split-dep",   required_argument, nullptr, 1034},
         {"dump",        required_argument, nullptr, 1035},
         {"matrix-free", required_argument, nullptr, 1036},
+        {"init",        required_argument, nullptr, 1037},
         {nullptr, 0, nullptr, 0}
     };
 
@@ -118,7 +119,7 @@ int main(int argc, char** argv)
             case 1020: wo.fp_tol = std::atof(optarg); break;
             case 1021: wo.fp_max = std::atoi(optarg); break;
             case 1022: wo.cfl_study = std::atoi(optarg); break;
-            case 1023: wo.time_poly = (std::string(optarg) != "sin"); break;
+            case 1023: wo.time_poly = (std::string(optarg) != "sin"); wo.time_zero = (std::string(optarg) == "zero"); break;   // zero (default), poly, sin
             case 1024: wo.eta_N = std::atof(optarg); break;
             case 1025: wo.eta_M = std::atof(optarg); break;
             case 1026: wo.test = std::atoi(optarg); break;
@@ -138,6 +139,7 @@ int main(int argc, char** argv)
             case 1034: wo.split_dep = std::atof(optarg); break;
             case 1035: wo.dump = std::atoi(optarg) != 0; break;
             case 1036: wo.matrix_free = std::atoi(optarg) != 0; break;
+            case 1037: wo.init = optarg; break;
             default:
                 std::cout << "wrong arguments" << std::endl;
                 return 1;

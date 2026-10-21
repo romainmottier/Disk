@@ -135,7 +135,7 @@ class second_order_operator {
     bool use_cg = false;
     sparse<T> Dinv, R;
     sparse<T> Pinv;    // pcg: inverse of the diagonal blocks of KFF
-    bool use_pcg = false;
+    bool use_pcg = false, use_dpcg = false;
     dvec<T> xF;    // warm start of the fixed point
 
 public:
@@ -143,7 +143,7 @@ public:
 
     dvec<T> minv(const dvec<T>& v) const { return sys.apply_Minv(v); }
 
-    second_order_operator(const wave_system<Mesh>& s, bool split) : sys(s), splitting(split) {
+    second_order_operator(const wave_system<Mesh>& s, bool split) : sys(s), splitting(split || s.opts.faces == "dpcg") {
         if (sys.opts.faces == "pcg") {
             /* conjugate gradient preconditioned by the diagonal blocks of KFF
              * (one per piece of face), warm started */
@@ -173,6 +173,12 @@ public:
             }
             Dinv = group_inverse(D, contiguous_groups(sys.piece_off, sys.piece_len));
             R = sys.KFF - D;
+            /* dpcg: the splitting accelerated by conjugate gradients
+             * preconditioned by D (as in the fast mode of wave_propagation):
+             * same solution and same stopping test, the increment of one
+             * splitting step |D^-1 (b - KFF x)| <= tol |x|; few iterations since
+             * the spectrum of D^-1 KFF lies in [1, 1 + gamma^star / gamma] */
+            use_dpcg = (sys.opts.faces == "dpcg");
         }
         else if (sys.opts.faces == "cg") {
             use_cg = true;
@@ -202,9 +208,11 @@ public:
     /* xF = -KFF^-1 KFT x */
     dvec<T> faces(const dvec<T>& x) {
         dvec<T> b = -sys.apply_KFT(x);
-        if (use_pcg) {
+        if (use_pcg || use_dpcg) {
+            const sparse<T>& P = use_dpcg ? Dinv : Pinv;
+            T tol = use_dpcg ? T(sys.opts.fp_tol) : T(1e-13);
             size_t it = pcg<T>([&](const dvec<T>& v) -> dvec<T> { return sys.KFF * v; },
-                               [&](const dvec<T>& v) -> dvec<T> { return Pinv * v; }, b, xF, T(1e-13), 20000);
+                               [&](const dvec<T>& v) -> dvec<T> { return P * v; }, b, xF, tol, 20000);
             fp_iterations += it;
             fp_calls++;
             fp_max_iter = std::max(fp_max_iter, it);

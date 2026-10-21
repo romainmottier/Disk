@@ -28,6 +28,17 @@ CFL2D = {(1, 'agglo'): {1: 0.13, 2: 0.06, 3: 0.035, 4: 0.023},
          (2, 'ext'):   {1: 0.07, 2: 0.038, 3: 0.024, 4: 0.011}}
 ETA_M = 1000   # mass stabilization of the polynomial extension
 
+# second order: fully explicit setting, gamma_D = 3 gamma*_D, faces by the
+# conjugate gradient preconditioned by the block-diagonal part D of the
+# splitting (modified on the faces of the ill-cut subcells for the extension)
+SET2 = {'agglo': ' --gamma-factor 3 --gamma-local 1 --faces dpcg',
+        'ext':   ' --gamma-factor 3 --gamma-local 1 --split-dep 2 --faces dpcg'}
+# CFL numbers of the fully explicit second-order scheme (ERK(4), quadrangles)
+CFLFE = {1: 0.05, 2: 0.027, 3: 0.017, 4: 0.011}
+# manufactured solution vanishing with its first time derivative at t = 0:
+# zero initial data, L2 projections (no global solve)
+TIME = ' --time zero --init l2'
+
 
 def method_args(m, eta_m=ETA_M):
     return f'--method {m}' + (f' --eta-M {eta_m}' if m == 'ext' else '')
@@ -49,32 +60,21 @@ def jobs():
     for f in (1, 2):
         for m in ('agglo', 'ext'):
             for k in (1, 2, 3, 4):
-                cfl = CFL2D[(f, m)][k]
+                cfl = CFL2D[(f, m)][k] if f == 1 else CFLFE[k]
                 mem = 4.0 if k >= 3 else 2.0
                 add('conv2d', f'f{f}_{m}_k{k}',
                     f'-M 0 -i 0 -K {k} -k {k} -L 0 -l 4 --formulation {f} {method_args(m)} '
-                    f'--scheme erk4 --cfl {cfl}', mem, 4 if k >= 3 else 1)
+                    f'--scheme erk4 --cfl {cfl}{SET2[m] if f == 2 else ""}{TIME}', mem, 4 if k >= 3 else 1)
 
     # 2D convergence on triangles (right triangles of the squares)
     for f in (1, 2):
         for m in ('agglo', 'ext'):
             for k in (1, 2, 3):
-                cfl = round(0.5 * CFL2D[(f, m)][k], 4)
+                cfl = round(0.5 * (CFL2D[(f, m)][k] if f == 1 else CFLFE[k]), 4)
                 add('conv2dtri', f'f{f}_{m}_k{k}',
                     f'-M 1 -i 0 -K {k} -k {k} -L 0 -l 4 --formulation {f} {method_args(m)} '
-                    f'--scheme erk4 --cfl {cfl}', 4.0 if k >= 3 else 2.0)
-
-    # 2D convergence of the fully explicit second-order scheme: faces by the
-    # fixed point (splitting) with gamma_D = 3 gamma*_D (own faces and
-    # modified splitting for the extension)
-    CFLFE = {1: 0.05, 2: 0.027, 3: 0.017, 4: 0.011}
-    for m in ('agglo', 'ext'):
-        for k in (1, 2, 3, 4):
-            sd = ' --split-dep 2' if m == 'ext' else ''
-            add('conv2dfe', f'f2_{m}_k{k}',
-                f'-M 0 -i 0 -K {k} -k {k} -L 0 -l 4 --formulation 2 {method_args(m)} --scheme erk4 '
-                f'--faces splitting --gamma-factor 3 --gamma-local 1{sd} --cfl {CFLFE[k]}', 4.0 if k >= 3 else 2.0,
-                4 if k >= 3 else 1)
+                    f'--scheme erk4 --cfl {cfl}{SET2[m] if f == 2 else ""}{TIME}', 4.0 if k >= 3 else 2.0,
+                    4 if k >= 3 else 1)
 
     # 3D convergence: sphere, hexahedra N^3 and tetrahedra 6 N^3 (one job per
     # mesh; meshes chosen so that every cell is cut once, without local
@@ -85,17 +85,15 @@ def jobs():
             for m in ('agglo', 'ext'):
                 for N in Ns:
                     for k in (1, 2, 3):
-                        cfl = round(fac * CFL2D[(f, m)][k], 4)
+                        cfl = round(fac * (CFL2D[(f, m)][k] if f == 1 else CFLFE[k]), 4)
                         cells = N**3 * (6 if M == 4 else 1)
                         w = cells * (k + 1)**3 / 64
-                        if f == 1:   # matrix-free (measured: tets N = 13, k = 3, below 2 GB)
-                            mem = 0.5 + 2.5e-4 * w
-                        else:        # factorizations of the faces (measured: tets N = 9, k = 3: 8.9 GB)
-                            mem = 0.5 + 8.9 * (w / 4374)**1.33
-                        faces = ''
+                        # matrix-free, no factorization (measured: tets N = 13, k = 3, below 2 GB for f = 1)
+                        mem = 0.5 + (2.5e-4 if f == 1 else 6e-4) * w
                         add('conv3d', f'M{M}_f{f}_{m}_k{k}_N{N:02d}',
                             f'-M {M} -i 0 -N {N} -L 0 -l 0 -K {k} -k {k} --formulation {f} {method_args(m)} '
-                            f'--scheme erk4 --cfl {cfl}{faces}', mem, 4 if mem > 3 else 1)
+                            f'--scheme erk4 --cfl {cfl}{SET2[m] if f == 2 else ""}{TIME}', mem,
+                            4 if w > 2000 else 1)
 
     # CFL study: circle of radius R swept over one cell of the mesh N = 40,
     # all the degrees in each job (no time integration)
@@ -137,7 +135,8 @@ def jobs():
         for m in ('agglo', 'ext'):
             add('energy', f'f{f}_{m}',
                 f'--test 1 -M 0 -i 1 -R 0.25 -k 2 -l 3 --formulation {f} {method_args(m)} --scheme leapfrog '
-                f'{MAT_APP} --src 0.5,0.12 --src-width 0.02 --f0 10 --tf 3 --cfl 0.03 --energy-every 5', 3.0)
+                f'{MAT_APP} --src 0.5,0.12 --src-width 0.02 --f0 10 --tf 3 --cfl {0.03 if f == 1 else 0.015}'
+                f'{SET2[m] if f == 2 else ""} --energy-every 5', 3.0)
 
     # application: flower-shaped elastic inclusion in a fluid, Ricker source
     snaps = '0.15,0.3,0.45,0.6,0.75,0.9'
@@ -146,7 +145,8 @@ def jobs():
         f'--src 0.5,0.12 --src-width 0.012 --f0 15 --tf 0.9 --cfl 0.035 --snapshots {snaps} --grid 1000', 2.0, 4)
     add('app', 'f2_agglo_k3',
         f'--test 1 -M 0 -i 1 -R 0.25 -N 20 -k 3 -l 3 --formulation 2 --method agglo --scheme leapfrog {MAT_APP} '
-        f'--src 0.5,0.12 --src-width 0.012 --f0 15 --tf 0.9 --cfl 0.018 --snapshots {snaps} --grid 1000', 3.0, 4)
+        f'--src 0.5,0.12 --src-width 0.012 --f0 15 --tf 0.9 --cfl 0.01{SET2["agglo"]} --snapshots {snaps} '
+        f'--grid 1000', 3.0, 4)
     return J
 
 
@@ -222,7 +222,7 @@ if __name__ == '__main__':
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('binary')
     ap.add_argument('outdir')
-    ap.add_argument('--groups', default='mesh,conv2d,conv2dtri,conv2dfe,conv3d,cfl,energy,app')
+    ap.add_argument('--groups', default='mesh,conv2d,conv2dtri,conv3d,cfl,energy,app')
     ap.add_argument('--jobs', type=int, default=20)
     ap.add_argument('--mem', type=float, default=48.0)
     ap.add_argument('--threads', type=int, default=22)
