@@ -24,3 +24,11 @@ endif()
 
 target_link_libraries(unfitted_HHO ${LINK_LIBS})
 install(TARGETS unfitted_HHO RUNTIME DESTINATION bin)
+
+# elasto-acoustic wave equations (first- and second-order formulations)
+add_executable(unfitted_wave src/wave/unfitted_wave.cpp
+               src/wave/run_wave_quadrangles.cpp src/wave/run_wave_triangles.cpp src/wave/run_wave_polygons.cpp
+               src/wave/run_wave_hexahedra.cpp src/wave/run_wave_tetrahedra.cpp src/wave/run_wave_polyhedra.cpp
+               src/common/hexagon_mesh.cpp)
+target_link_libraries(unfitted_wave ${LINK_LIBS})
+install(TARGETS unfitted_wave RUNTIME DESTINATION bin)

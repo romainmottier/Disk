@@ -1,0 +1,136 @@
+/*
+ * Unfitted HHO methods for the elasto-acoustic wave equations, in their
+ * first-order (velocity-stress / velocity-pressure) and second-order
+ * (displacement / potential) formulations, with explicit time schemes.
+ *
+ * Geometry options (as unfitted_HHO): -M mesh (0 quadrangles, 1 triangles,
+ * 2 polygons, 3 hexahedra, 4 tetrahedra, 5 polyhedra), -k/-K degrees,
+ * -l/-L levels, -N cells per direction of the level 0, -i interface, -R
+ * radius, -a threshold of the ill-cut cells, -P pairing, -g interface
+ * representation, -x local refinement.
+ * Wave options: --formulation 1|2, --method agglo|ext|none, --solid neg|pos,
+ * --tf, --cfl, --steps, --scheme erk1..erk4|leapfrog, --faces direct|splitting,
+ * --eta-f, --eta-s, --stab-h, --gamma, --gamma-factor, --gamma-local,
+ * --eta-N, --eta-M (polynomial extension: weights of s^N and of the mass
+ * stabilization), --rho-f, --c-f, --rho-s, --cp, --cs, --energy, --time poly|sin (time
+ * dependence of the manufactured solution), --cfl-study 1.
+ * Example (first order, circle, k = 0..3, levels 0..4):
+ *   ./unfitted_wave -k 3 -l 4 --formulation 1
+ */
+
+#include <getopt.h>
+#include <iostream>
+#include <string>
+
+#include "unfitted_wave_run.hpp"
+
+int main(int argc, char** argv)
+{
+    simulation_options geo;
+    geo.refinement = 3;
+    uwave::wave_options wo;
+
+    static struct option longopts[] = {
+        {"formulation", required_argument, nullptr, 1000},
+        {"method",      required_argument, nullptr, 1001},
+        {"solid",       required_argument, nullptr, 1002},
+        {"tf",          required_argument, nullptr, 1003},
+        {"cfl",         required_argument, nullptr, 1004},
+        {"steps",       required_argument, nullptr, 1005},
+        {"scheme",      required_argument, nullptr, 1006},
+        {"faces",       required_argument, nullptr, 1007},
+        {"eta-f",       required_argument, nullptr, 1008},
+        {"eta-s",       required_argument, nullptr, 1009},
+        {"stab-h",      required_argument, nullptr, 1010},
+        {"gamma",       required_argument, nullptr, 1011},
+        {"gamma-factor",required_argument, nullptr, 1012},
+        {"gamma-local", required_argument, nullptr, 1013},
+        {"rho-f",       required_argument, nullptr, 1014},
+        {"c-f",         required_argument, nullptr, 1015},
+        {"rho-s",       required_argument, nullptr, 1016},
+        {"cp",          required_argument, nullptr, 1017},
+        {"cs",          required_argument, nullptr, 1018},
+        {"energy",      required_argument, nullptr, 1019},
+        {"fp-tol",      required_argument, nullptr, 1020},
+        {"fp-max",      required_argument, nullptr, 1021},
+        {"cfl-study",   required_argument, nullptr, 1022},
+        {"time",        required_argument, nullptr, 1023},
+        {"eta-N",       required_argument, nullptr, 1024},
+        {"eta-M",       required_argument, nullptr, 1025},
+        {nullptr, 0, nullptr, 0}
+    };
+
+    int ch;
+    while ((ch = getopt_long(argc, argv, "M:l:L:k:K:i:R:N:x:a:P:g:r:b:", longopts, nullptr)) != -1) {
+        switch (ch) {
+            case 'M': geo.mesh = std::atoi(optarg); break;
+            case 'l': geo.l_divs = std::atoi(optarg); break;
+            case 'L': geo.l_min = std::atoi(optarg); break;
+            case 'k': geo.degree = std::atoi(optarg); break;
+            case 'K': geo.k_min = std::atoi(optarg); break;
+            case 'i': geo.lv_set = std::atoi(optarg); break;
+            case 'R': geo.radius = std::atof(optarg); break;
+            case 'N': geo.base_cells = std::atoi(optarg); break;
+            case 'x': geo.refinement = std::atoi(optarg); break;
+            case 'a': geo.threshold = std::atof(optarg); break;
+            case 'P': geo.pairing = std::atoi(optarg); break;
+            case 'g': geo.curve = std::atoi(optarg); break;
+            case 'r': geo.int_refsteps = std::atoi(optarg); break;
+            case 'b': geo.basis = std::atoi(optarg); break;
+            case 1000: wo.formulation = std::atoi(optarg); break;
+            case 1001: {
+                std::string m = optarg;
+                wo.method = (m == "agglo") ? 0 : (m == "ext") ? 1 : (m == "none") ? 2 : 99;
+                break;
+            }
+            case 1002: wo.solid_negative = (std::string(optarg) != "pos"); break;
+            case 1003: wo.tf = std::atof(optarg); break;
+            case 1004: wo.cfl = std::atof(optarg); break;
+            case 1005: wo.steps = std::atoi(optarg); break;
+            case 1006: wo.scheme = optarg; break;
+            case 1007: wo.faces = optarg; break;
+            case 1008: wo.eta_f = std::atof(optarg); break;
+            case 1009: wo.eta_s = std::atof(optarg); break;
+            case 1010: wo.stab_h = std::atoi(optarg) != 0; break;
+            case 1011: wo.gamma = std::atof(optarg); break;
+            case 1012: wo.gamma_factor = std::atof(optarg); break;
+            case 1013: wo.gamma_local = std::atoi(optarg) != 0; break;
+            case 1014: wo.mat.rho_f = std::atof(optarg); break;
+            case 1015: wo.mat.c_f = std::atof(optarg); break;
+            case 1016: wo.mat.rho_s = std::atof(optarg); break;
+            case 1017: wo.mat.cp = std::atof(optarg); break;
+            case 1018: wo.mat.cs = std::atof(optarg); break;
+            case 1019: wo.energy = std::atoi(optarg) != 0; break;
+            case 1020: wo.fp_tol = std::atof(optarg); break;
+            case 1021: wo.fp_max = std::atoi(optarg); break;
+            case 1022: wo.cfl_study = std::atoi(optarg); break;
+            case 1023: wo.time_poly = (std::string(optarg) != "sin"); break;
+            case 1024: wo.eta_N = std::atof(optarg); break;
+            case 1025: wo.eta_M = std::atof(optarg); break;
+            default:
+                std::cout << "wrong arguments" << std::endl;
+                return 1;
+        }
+    }
+    if (wo.method > 2) {
+        std::cout << "--method agglo|ext|none" << std::endl;
+        return 1;
+    }
+
+    std::cout << "    Mesh -M " << geo.mesh << " (" << mesh_kind_name(geo.mesh) << "), interface -i " << geo.lv_set
+              << ", degrees " << geo.k_min << ".." << geo.degree << ", levels " << geo.l_min << ".." << geo.l_divs
+              << ", threshold " << geo.threshold << std::endl;
+
+    switch (mesh_kind(geo.mesh)) {
+        case mesh_kind::quadrangles: run_wave_quadrangles(geo, wo); break;
+        case mesh_kind::triangles:   run_wave_triangles(geo, wo); break;
+        case mesh_kind::polygons:    run_wave_polygons(geo, wo); break;
+        case mesh_kind::hexahedra:   run_wave_hexahedra(geo, wo); break;
+        case mesh_kind::tetrahedra:  run_wave_tetrahedra(geo, wo); break;
+        case mesh_kind::polyhedra:   run_wave_polyhedra(geo, wo); break;
+        default:
+            std::cout << "Unknown mesh " << geo.mesh << std::endl;
+            return 1;
+    }
+    return 0;
+}
