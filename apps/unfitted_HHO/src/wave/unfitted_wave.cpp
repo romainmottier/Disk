@@ -68,6 +68,7 @@ int main(int argc, char** argv)
         {"snapshots",   required_argument, nullptr, 1031},
         {"grid",        required_argument, nullptr, 1032},
         {"energy-every",required_argument, nullptr, 1033},
+        {"split-dep",   required_argument, nullptr, 1034},
         {nullptr, 0, nullptr, 0}
     };
 
@@ -132,6 +133,7 @@ int main(int argc, char** argv)
             case 1031: wo.snapshots = optarg; break;
             case 1032: wo.grid = std::atoi(optarg); break;
             case 1033: wo.energy_every = std::max(1, std::atoi(optarg)); break;
+            case 1034: wo.split_dep = std::atof(optarg); break;
             default:
                 std::cout << "wrong arguments" << std::endl;
                 return 1;

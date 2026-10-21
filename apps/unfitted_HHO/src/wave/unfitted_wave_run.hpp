@@ -81,6 +81,37 @@ coupled_groups(const wave_system<Mesh>& sys)
     return ret;
 }
 
+/* Description of the elements (2D, for the figures): "cell id x y x y ..."
+ * (vertices), "interface id x y x y ..." (points of T^Gamma), "element e side
+ * medium ill_cut partner members..." */
+template<disk::CutMesh Mesh>
+void
+dump_elements(const Mesh& msh, const std::vector<wave_element<Mesh>>& elems, const std::string& filename)
+{
+    std::ofstream ofs(filename);
+    ofs << std::setprecision(10);
+    for (auto& cl : msh) {
+        ofs << "cell " << offset(msh, cl);
+        for (auto& p : points(msh, cl))
+            ofs << " " << p[0] << " " << p[1];
+        ofs << std::endl;
+        if (disk::is_cut(msh, cl)) {
+            ofs << "interface " << offset(msh, cl);
+            for (auto& qp : disk::integrate_interface(msh, cl, 12, disk::location::IN_NEGATIVE_SIDE))
+                ofs << " " << qp.point()[0] << " " << qp.point()[1];
+            ofs << std::endl;
+        }
+    }
+    for (size_t e = 0; e < elems.size(); e++) {
+        const auto& E = elems[e];
+        ofs << "element " << e << " " << (E.side == disk::location::IN_NEGATIVE_SIDE ? "neg" : "pos") << " "
+            << (E.med == medium::solid ? "solid" : "fluid") << " " << E.ill_cut << " " << E.partner;
+        for (auto m : E.members)
+            ofs << " " << m;
+        ofs << std::endl;
+    }
+}
+
 template<typename Mesh>
 void
 wave_convergence(const simulation_options& geo, const wave_options& wo)
@@ -143,6 +174,8 @@ wave_convergence(const simulation_options& geo, const wave_options& wo)
                 if (disk::is_cut(msh, cl))
                     ncut++;
 
+            if (std::getenv("UWAVE_DUMP") && DIM == 2)
+                dump_elements(msh, elems, "elements_l" + std::to_string(l) + ".txt");
             wave_system<cut_mesh_type> sys(msh, std::move(elems), wo, deg, bopt);
             sys.assemble();
             /* separable loads: F(t) = sum_i c_i(t) F_i */

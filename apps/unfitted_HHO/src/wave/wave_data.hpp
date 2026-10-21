@@ -59,6 +59,9 @@ struct wave_options {
     bool        stab_h = false;     // first order: weight scaled by 1/h
     double      gamma = 1.0;        // second order: weight of the stabilization (gamma/h, x 2mu or 1/rho_f)
     double      gamma_factor = 0.0; // second order: gamma = factor * gamma* (0: gamma fixed)
+    double      split_dep = 0.0;    // second order, splitting with the polynomial extension: the block of D
+                                    //   of the faces of the ill-cut subcells is split_dep times the block of
+                                    //   KFF, gamma* excluding these faces (0: splitting of Steins et al.)
     bool        gamma_local = false;// gamma* per element instead of global
     double      eta_N = -1.0;       // polynomial extension, s^N: x >= 0 fixed; x < 0: |x| (first order),
                                     //   |x| 20 (k+1)^2 (second order)

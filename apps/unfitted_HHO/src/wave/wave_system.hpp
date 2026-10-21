@@ -128,6 +128,7 @@ public:
     sparse<T>   M, KTT, KTF, KFT, KFF, C;
     sparse<T>   DFF;                    // second order: block-diagonal part gamma sigma* of KFF (splitting)
     std::vector<T> gamma_star;          // second order: critical weight of each element
+    std::vector<bool> dependent_piece;  // pieces of faces of the ill-cut subcells (polynomial extension)
     std::vector<T> gamma_elem;          // second order: weight of the stabilization of each element
 
     /* quadratures */
@@ -263,6 +264,12 @@ public:
 
         gamma_star.assign(elems.size(), 0.0);
         gamma_elem.assign(elems.size(), opts.gamma);
+        dependent_piece.assign(piece_off.size(), false);
+        for (auto& E : elems)
+            if (E.ill_cut)
+                for (auto& fm : E.faces)
+                    if (!msh.is_boundary(fm.first))
+                        dependent_piece[piece_of.at(piece_key(fm.first, E.side))] = true;
         for (size_t e = 0; e < elems.size(); e++)
             pmaps[e] = primal_map(e);
 
@@ -333,7 +340,15 @@ public:
                     S_crit[e].block(o, o, Sd.rows(), Sd.cols()) = Sd;
                     o += Sd.rows();
                 }
-                gamma_star[e] = critical_weight(e, A_rec[e], S_crit[e], map);
+                if (opts.split_dep > 0) {
+                    /* gamma* on the own faces only: the faces of the
+                     * dependent ill-cut subcells get their own block of D */
+                    dmat<T> So = dmat<T>::Zero(np, np);
+                    So.topLeftCorner(S_unit[e].rows(), S_unit[e].cols()) = S_unit[e];
+                    gamma_star[e] = critical_weight(e, A_rec[e], So, map);
+                }
+                else
+                    gamma_star[e] = critical_weight(e, A_rec[e], S_crit[e], map);
                 maps[e] = map;
             }
 

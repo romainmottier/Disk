@@ -114,8 +114,27 @@ public:
     second_order_operator(const wave_system<Mesh>& s, bool split) : sys(s), splitting(split) {
         Minv = group_inverse(sys.M, sys.mass_groups);
         if (splitting) {
-            Dinv = group_inverse(sys.DFF, contiguous_groups(sys.piece_off, sys.piece_len));
-            R = sys.KFF - sys.DFF;
+            sparse<T> D = sys.DFF;
+            if (sys.opts.split_dep > 0) {
+                /* faces of the ill-cut subcells: damped block Jacobi */
+                std::vector<long> piece(sys.NF, -1);
+                for (size_t p = 0; p < sys.piece_off.size(); p++)
+                    for (size_t i = 0; i < sys.piece_len[p]; i++)
+                        piece[sys.piece_off[p] + i] = p;
+                std::vector<Eigen::Triplet<T>> tr;
+                for (int c = 0; c < sys.DFF.outerSize(); c++)
+                    for (typename sparse<T>::InnerIterator it(sys.DFF, c); it; ++it)
+                        if (!sys.dependent_piece[piece[it.row()]])
+                            tr.emplace_back(it.row(), it.col(), it.value());
+                for (int c = 0; c < sys.KFF.outerSize(); c++)
+                    for (typename sparse<T>::InnerIterator it(sys.KFF, c); it; ++it)
+                        if (piece[it.row()] == piece[it.col()] && sys.dependent_piece[piece[it.row()]])
+                            tr.emplace_back(it.row(), it.col(), sys.opts.split_dep * it.value());
+                D.setZero();
+                D.setFromTriplets(tr.begin(), tr.end());
+            }
+            Dinv = group_inverse(D, contiguous_groups(sys.piece_off, sys.piece_len));
+            R = sys.KFF - D;
         }
         else if (sys.opts.faces == "cg") {
             use_cg = true;

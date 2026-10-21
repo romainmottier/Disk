@@ -2,7 +2,7 @@
 """Campaigns of the preprint on unfitted HHO methods for elasto-acoustic waves
 (unfitted_wave): convergence in 2D and 3D, CFL study, energy, application.
 
-usage: run_wave_paper.py BINARY OUTDIR [--groups conv2d,conv3d,cfl,energy,app]
+usage: run_wave_paper.py BINARY OUTDIR [--groups conv2d,conv2dfe,conv3d,cfl,energy,app]
                          [--jobs 20] [--mem 70] [--list]
 
 Each job runs in OUTDIR/<group>/<name> (args.txt, out.txt and the files
@@ -46,18 +46,32 @@ def jobs():
                     f'-M 0 -i 0 -K {k} -k {k} -L 0 -l 4 --formulation {f} {method_args(m)} '
                     f'--scheme erk4 --cfl {cfl}', mem)
 
-    # 3D convergence: sphere, hexahedra N^3 and tetrahedra 6 N^3 (one job per mesh)
-    for M, Ns in ((3, (5, 7, 10, 14, 20)), (4, (4, 5, 7, 10, 14))):
+    # 2D convergence of the fully explicit second-order scheme: faces by the
+    # fixed point (splitting) with gamma_D = 3 gamma*_D (own faces and
+    # modified splitting for the extension)
+    CFLFE = {1: 0.05, 2: 0.027, 3: 0.017, 4: 0.011}
+    for m in ('agglo', 'ext'):
+        for k in (1, 2, 3, 4):
+            sd = ' --split-dep 2' if m == 'ext' else ''
+            add('conv2dfe', f'f2_{m}_k{k}',
+                f'-M 0 -i 0 -K {k} -k {k} -L 0 -l 4 --formulation 2 {method_args(m)} --scheme erk4 '
+                f'--faces splitting --gamma-factor 3 --gamma-local 1{sd} --cfl {CFLFE[k]}', 4.0 if k >= 3 else 2.0)
+
+    # 3D convergence: sphere, hexahedra N^3 and tetrahedra 6 N^3 (one job per
+    # mesh; meshes chosen so that every cell is cut once, without local
+    # refinement); second order: faces by conjugate gradient (memory)
+    for M, Ns, fac in ((3, (4, 5, 7, 10, 14), 0.6), (4, (5, 7, 9, 11, 13), 0.35)):
         for f in (1, 2):
             for m in ('agglo', 'ext'):
                 for N in Ns:
                     for k in (1, 2, 3):
-                        cfl = 0.6 * CFL2D[(f, m)][k]
-                        cells = N**3 * (6 if M == 4 else 1)
-                        mem = 1.0 + cells * (k + 1)**4 * 2e-5
-                        add('conv3d', f'M{M}_f{f}_{m}_k{k}_N{N}',
+                        cfl = round(fac * CFL2D[(f, m)][k], 4)
+                        cells = N**3 * (6 * 0.7 if M == 4 else 1)
+                        mem = (0.3 + 1.2e-3 * cells * (k + 1)**3 / 64) * (1.5 if f == 2 else 1.0)
+                        faces = ' --faces cg' if f == 2 else ''
+                        add('conv3d', f'M{M}_f{f}_{m}_k{k}_N{N:02d}',
                             f'-M {M} -i 0 -N {N} -L 0 -l 0 -K {k} -k {k} --formulation {f} {method_args(m)} '
-                            f'--scheme erk4 --cfl {cfl}', mem)
+                            f'--scheme erk4 --cfl {cfl}{faces}', mem)
 
     # CFL study: circle of radius R swept over one cell of the mesh N = 40,
     # all the degrees in each job (no time integration)
@@ -80,9 +94,10 @@ def jobs():
             # second order, weight of the splitting gamma_D = 3 gamma*_D (fully explicit setting)
             if f == 2:
                 for i, R in enumerate(Rs):
+                    sd = ' --split-dep 2' if m == 'ext' else ''
                     add('cfl', f'f2s_{m}_R{i:02d}',
                         f'-M 0 -i 0 -R {R:.6f} -N 40 -L 0 -l 0 -K 1 -k 4 --formulation 2 {method_args(m)} '
-                        f'--gamma-factor 3 --gamma-local 1 --cfl-study 1')
+                        f'--gamma-factor 3 --gamma-local 1{sd} --cfl-study 1')
         # uncut references: the whole domain solid (negative side of a large circle) or fluid
         add('cfl', f'f{f}_uncut_solid', f'-M 0 -i 0 -R 2 -N 40 -L 0 -l 0 -K 1 -k 4 --formulation {f} --cfl-study 1')
         add('cfl', f'f{f}_uncut_fluid',
@@ -163,7 +178,7 @@ if __name__ == '__main__':
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('binary')
     ap.add_argument('outdir')
-    ap.add_argument('--groups', default='conv2d,conv3d,cfl,energy,app')
+    ap.add_argument('--groups', default='conv2d,conv2dfe,conv3d,cfl,energy,app')
     ap.add_argument('--jobs', type=int, default=20)
     ap.add_argument('--mem', type=float, default=70.0)
     ap.add_argument('--list', action='store_true')
