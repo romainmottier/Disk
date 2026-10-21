@@ -69,25 +69,27 @@ def conv_panel(ax, data, field, ks, title, order_of_k):
     ax.invert_xaxis()
 
 
-def fig_conv2d(res, out):
+def fig_conv2d(res, out, group="conv2d", forms=(1, 2), ks=(1, 2, 3, 4)):
     for f, fields in ((1, [("$\\|p-p_h\\|$ (fluid)", 0), ("$\\|\\mathbf{q}-\\mathbf{q}_h\\|$ (fluid)", 1),
                             ("$\\|\\mathbf{v}-\\mathbf{v}_h\\|$ (solid)", 2),
                             ("$\\|\\sigma-\\sigma_h\\|$ (solid)", 3)]),
                       (2, [("$\\|\\phi-\\phi_h\\|$ (fluid)", 0), ("$\\|\\partial_t\\phi-\\dot{\\phi}_h\\|$ (fluid)", 1),
                            ("$\\|\\mathbf{u}-\\mathbf{u}_h\\|$ (solid)", 2),
                            ("$\\|\\partial_t\\mathbf{u}-\\dot{\\mathbf{u}}_h\\|$ (solid)", 3)])):
+        if f not in forms:
+            continue
         data = {}
         for m, _, _ in METHODS:
-            for k in (1, 2, 3, 4):
-                data[(m, k)] = read_errors(os.path.join(res, "conv2d", f"f{f}_{m}_k{k}", "wave_errors.txt"))
+            for k in ks:
+                data[(m, k)] = read_errors(os.path.join(res, group, f"f{f}_{m}_k{k}", "wave_errors.txt"))
         fig, axes = plt.subplots(2, 2, figsize=(7.0, 6.2))
         order = (lambda k: k + 1) if f == 1 else (lambda k: k + 2)
         for ax, (title, i) in zip(axes.flat, fields):
-            conv_panel(ax, data, i, (1, 2, 3, 4), title, order)
+            conv_panel(ax, data, i, ks, title, order)
         for ax in axes.flat:
             ax.legend(ncol=2, loc="lower left")
         fig.tight_layout()
-        fig.savefig(os.path.join(out, f"conv2d_f{f}.pdf"))
+        fig.savefig(os.path.join(out, f"{group}_f{f}.pdf"))
         plt.close(fig)
 
 
@@ -213,21 +215,75 @@ def fig_cfl(res, out):
     plt.close(fig)
 
 
-def fig_energy(res, out):
-    fig, ax = plt.subplots(1, 2, figsize=(7.0, 2.6))
-    for f, a in ((1, ax[0]), (2, ax[1])):
+def fig_energy(res, out, t_off=0.3):
+    """discrete energy: Ricker source, then free evolution (t > t_off)"""
+    fig, ax = plt.subplots(1, 2, figsize=(7.0, 2.7))
+    cols = {1: "tab:blue", 2: "tab:red"}
+    for f in (1, 2):
         for m, ls, mlab in METHODS:
             p = os.path.join(res, "energy", f"f{f}_{m}", "energy.txt")
             if not os.path.exists(p):
                 continue
             d = np.loadtxt(p)
-            a.plot(d[:, 0], d[:, 1] / d[:, 1].max(), ls, label=mlab)
-        a.set_xlabel("$t$")
-        a.set_title("first order, ERK(4)" if f == 1 else "second order, leapfrog")
-        a.legend()
-    ax[0].set_ylabel("$\\mathcal{E}_h(t)/\\max\\mathcal{E}_h$")
+            lab = ("first order, ERK(4)" if f == 1 else "second order, leapfrog") + f", {mlab}"
+            ax[0].plot(d[:, 0], d[:, 1] / d[:, 1].max(), ls, color=cols[f], label=lab)
+            sel = d[:, 0] >= t_off
+            e0 = d[sel][0, 1]
+            var = np.abs(d[sel, 1] - e0) / e0
+            ax[1].semilogy(d[sel, 0], np.maximum(var, 1e-17), ls, color=cols[f], label=lab)
+    ax[0].set_xlabel("$t$")
+    ax[0].set_ylabel("$\\mathcal{E}_h(t)/\\max_t\\mathcal{E}_h$")
+    ax[0].legend(fontsize=6)
+    ax[1].set_xlabel("$t$")
+    ax[1].set_ylabel(f"$|\\mathcal{{E}}_h(t)-\\mathcal{{E}}_h({t_off})|/\\mathcal{{E}}_h({t_off})$")
+    ax[1].legend(fontsize=6)
     fig.tight_layout()
     fig.savefig(os.path.join(out, "energy.pdf"))
+    plt.close(fig)
+
+
+def read_snapshot(path):
+    with open(path, "rb") as f:
+        nx, ny = np.frombuffer(f.read(8), dtype=np.int32)
+        t = np.frombuffer(f.read(8), dtype=np.float64)[0]
+        data = np.frombuffer(f.read(), dtype=np.float32)
+    n = nx * ny
+    return t, data[:n].reshape(ny, nx), data[n:2*n].reshape(ny, nx), data[2*n:].reshape(-1, ny, nx)
+
+
+def fig_app(res, out, run="f1_agglo_k3", clip=0.35, name="snapshots"):
+    """snapshots: pressure in the fluid, velocity magnitude in the solid"""
+    from matplotlib.colors import TwoSlopeNorm
+    files = sorted(glob.glob(os.path.join(res, "app", run, "snapshot_*.bin")),
+                   key=lambda s: int(s.split("_")[-1].split(".")[0]))
+    if not files:
+        return
+    snaps = [read_snapshot(f) for f in files]
+    pm = max(np.abs(sn[2]).max() for sn in snaps)
+    vm = max(np.sqrt((sn[3]**2).sum(axis=0)).max() for sn in snaps)
+    ncol = 3
+    nrow = (len(snaps) + ncol - 1) // ncol
+    fig, axes = plt.subplots(nrow, ncol, figsize=(7.0, 2.45 * nrow), squeeze=False)
+    for ax, (t, mask, pres, vel) in zip(axes.flat, snaps):
+        vmag = np.sqrt((vel**2).sum(axis=0))
+        ext = (0, 1, 0, 1)
+        ip = ax.imshow(np.ma.masked_where(mask != 0, pres), origin="lower", extent=ext, cmap="RdBu_r",
+                       norm=TwoSlopeNorm(0.0, -clip * pm, clip * pm), interpolation="bilinear")
+        iv = ax.imshow(np.ma.masked_where(mask != 1, vmag), origin="lower", extent=ext, cmap="magma",
+                       vmin=0, vmax=clip * vm, interpolation="bilinear")
+        ax.contour(np.linspace(0, 1, mask.shape[1]), np.linspace(0, 1, mask.shape[0]), mask, levels=[0.5],
+                   colors="k", linewidths=0.5)
+        ax.set_title(f"$t = {t:.2f}$")
+        ax.set_xticks([]); ax.set_yticks([])
+        ax.grid(False)
+    for ax in axes.flat[len(snaps):]:
+        ax.axis("off")
+    fig.subplots_adjust(left=0.02, right=0.86, top=0.95, bottom=0.03, wspace=0.05, hspace=0.15)
+    cp = fig.add_axes([0.88, 0.55, 0.015, 0.38])
+    cv = fig.add_axes([0.88, 0.07, 0.015, 0.38])
+    fig.colorbar(ip, cax=cp).set_label("pressure (fluid)", fontsize=7)
+    fig.colorbar(iv, cax=cv).set_label("velocity magnitude (solid)", fontsize=7)
+    fig.savefig(os.path.join(out, f"{name}.pdf"), dpi=200)
     plt.close(fig)
 
 
@@ -337,13 +393,15 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("results")
     ap.add_argument("figures")
-    ap.add_argument("--only", default="mesh,conv2d,conv3d,cfl,energy")
+    ap.add_argument("--only", default="mesh,conv2d,conv3d,cfl,energy,app")
     a = ap.parse_args()
     os.makedirs(a.figures, exist_ok=True)
     style()
     only = a.only.split(",")
     if "conv2d" in only:
         fig_conv2d(a.results, a.figures)
+        fig_conv2d(a.results, a.figures, group="conv2dtri", ks=(1, 2, 3))
+        fig_conv2d(a.results, a.figures, group="conv2dfe", forms=(2,))
     if "conv3d" in only:
         fig_conv3d(a.results, a.figures)
     if "cfl" in only:
@@ -352,6 +410,9 @@ def main():
         fig_energy(a.results, a.figures)
     if "mesh" in only:
         fig_mesh(a.results, a.figures)
+    if "app" in only:
+        fig_app(a.results, a.figures)
+        fig_app(a.results, a.figures, run="f2_agglo_k3", name="snapshots_f2")
 
 
 if __name__ == "__main__":

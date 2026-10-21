@@ -36,6 +36,10 @@ def jobs():
     def add(group, name, args, mem=2.0):
         J.append((group, name, args, mem))
 
+    # description of a cut mesh (figure)
+    for m in ('agglo', 'ext'):
+        add('mesh', m, f'-M 0 -i 0 -K 1 -k 1 -L 1 -l 1 --formulation 1 {method_args(m)} --steps 1 --dump 1', 1.0)
+
     # 2D convergence: circle, quadrangles 10 2^l, l = 0..4, polynomial in time
     for f in (1, 2):
         for m in ('agglo', 'ext'):
@@ -45,6 +49,15 @@ def jobs():
                 add('conv2d', f'f{f}_{m}_k{k}',
                     f'-M 0 -i 0 -K {k} -k {k} -L 0 -l 4 --formulation {f} {method_args(m)} '
                     f'--scheme erk4 --cfl {cfl}', mem)
+
+    # 2D convergence on triangles (right triangles of the squares)
+    for f in (1, 2):
+        for m in ('agglo', 'ext'):
+            for k in (1, 2, 3):
+                cfl = round(0.5 * CFL2D[(f, m)][k], 4)
+                add('conv2dtri', f'f{f}_{m}_k{k}',
+                    f'-M 1 -i 0 -K {k} -k {k} -L 0 -l 4 --formulation {f} {method_args(m)} '
+                    f'--scheme erk4 --cfl {cfl}', 4.0 if k >= 3 else 2.0)
 
     # 2D convergence of the fully explicit second-order scheme: faces by the
     # fixed point (splitting) with gamma_D = 3 gamma*_D (own faces and
@@ -178,7 +191,7 @@ if __name__ == '__main__':
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('binary')
     ap.add_argument('outdir')
-    ap.add_argument('--groups', default='conv2d,conv2dfe,conv3d,cfl,energy,app')
+    ap.add_argument('--groups', default='mesh,conv2d,conv2dtri,conv2dfe,conv3d,cfl,energy,app')
     ap.add_argument('--jobs', type=int, default=20)
     ap.add_argument('--mem', type=float, default=70.0)
     ap.add_argument('--list', action='store_true')

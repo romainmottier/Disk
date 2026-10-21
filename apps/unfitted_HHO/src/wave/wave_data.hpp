@@ -74,6 +74,7 @@ struct wave_options {
     std::string snapshots = "";     // application: times of the snapshots, comma separated
     size_t      grid = 800;         // application: snapshot grid (grid x grid points)
     size_t      energy_every = 10;  // application: energy written every n steps
+    bool        dump = false;       // write the description of the elements (2D, elements_l<level>.txt)
     bool        time_poly = true;   // manufactured solution polynomial (true) or sinusoidal in time
     materials<double> mat;
     size_t      cfl_study = 0;      // 1: estimate the spectral radius of the evolution operator

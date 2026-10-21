@@ -174,7 +174,7 @@ wave_convergence(const simulation_options& geo, const wave_options& wo)
                 if (disk::is_cut(msh, cl))
                     ncut++;
 
-            if (std::getenv("UWAVE_DUMP") && DIM == 2)
+            if ((wo.dump || std::getenv("UWAVE_DUMP")) && DIM == 2)
                 dump_elements(msh, elems, "elements_l" + std::to_string(l) + ".txt");
             wave_system<cut_mesh_type> sys(msh, std::move(elems), wo, deg, bopt);
             sys.assemble();
