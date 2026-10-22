@@ -235,8 +235,9 @@ wave_convergence(const simulation_options& geo, const wave_options& wo)
                 dvec<T> y = sys.project(p_at(0), v_at(0), q_at(0), s_at(0));
                 erk_tableau<T> tab(wo.scheme == "leapfrog" ? 4 : std::stoi(wo.scheme.substr(3)));
                 T E0 = 0.5 * y.dot(sys.apply_M(y));
+                erk_workspace<T> ws;
                 for (size_t n = 0; n < N; n++)
-                    erk_step(tab, f, n*dt, dt, y);
+                    erk_step(tab, f, n*dt, dt, y, ws);
                 err = sys.errors(y, p_at(wo.tf), v_at(wo.tf), q_at(wo.tf), s_at(wo.tf));
                 if (wo.energy)
                     extra = " energy " + std::to_string(E0) + " -> " + std::to_string(0.5 * y.dot(sys.apply_M(y)));
@@ -304,8 +305,9 @@ wave_convergence(const simulation_options& geo, const wave_options& wo)
                     dvec<T> Y(2*NT);
                     Y.head(NT) = ritz0;
                     Y.tail(NT) = sys.project(p_at(0), v_at(0), zero_v, zero_m);
+                    erk_workspace<T> ws;
                     for (size_t n = 0; n < N; n++)
-                        erk_step(tab, f, n*dt, dt, Y);
+                        erk_step(tab, f, n*dt, dt, Y, ws);
                     err  = sys.errors(Y.head(NT), phi_at(wo.tf), u_at(wo.tf), zero_v, zero_m);
                     errt = sys.errors(dvec<T>(Y.tail(NT)), p_at(wo.tf), v_at(wo.tf), zero_v, zero_m);
                 }

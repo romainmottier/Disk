@@ -19,6 +19,7 @@
 #pragma once
 
 #include <algorithm>
+#include <chrono>
 #include <functional>
 #include <iostream>
 #include <map>
@@ -37,6 +38,11 @@ namespace uwave {
 
 template<typename T>
 using sparse = Eigen::SparseMatrix<T>;
+
+/* matrices only used in products: row-major, so that Eigen parallelizes the
+ * products by dense vectors (OpenMP) */
+template<typename T>
+using sparse_rm = Eigen::SparseMatrix<T, Eigen::RowMajor>;
 
 /* Inverse of a matrix whose nonzero entries only couple the indices of a
  * same group (block diagonal up to a permutation) */
@@ -324,7 +330,14 @@ public:
         dmat<T> Ktt, Ktf, Kft, Mm, Mi;
         dmat<T> D, E;            // first order: -Mi Ktt, -Mi Ktf
         dmat<T> Ai;              // second order: (Ktt + M)^-1 (Ritz projection)
+        dmat<T> Kff;             // second order: face-face block (matrix-free products of KFF)
         std::vector<long> face;  // global face unknown of the local face unknown i of the element j (ne x nf), -1: boundary
+        /* scatter by face unknown (no write conflicts between threads):
+         * the entries sc_idx[sc_ptr[n] .. sc_ptr[n+1]) of a matrix nf x ne
+         * (column-major) are summed into the face unknown sc_g[n] */
+        std::vector<size_t> sc_ptr, sc_idx;
+        std::vector<long>   sc_g;
+        mutable dmat<T>     buf_in, buf_out;   // work arrays (nf x ne)
     };
     std::vector<class_blocks> classes;
     size_t NT_reg = 0;           // cell unknowns of the regular elements in matrix-free mode: [0, NT_reg)
@@ -332,7 +345,9 @@ public:
     /* restrictions to the cell unknowns of the other elements [NT_reg, NT)
      * (rows, or columns for KFT), so that the sparse products do not run over
      * the whole vectors */
-    sparse<T> KTTi, KTFi, KFTi, Mi_, Minvi;
+    sparse_rm<T> KTTi, KTFi, KFTi, Mi_, Minvi;
+    sparse_rm<T> KFFi;           // second order: face-face part of the other elements (KFF = KFFi + classes)
+    sparse_rm<T> KFF_rm;         // second order: KFF for the assembled product (see tune_KFF)
 
     bool mf() const { return opts.matrix_free; }
 
@@ -341,7 +356,7 @@ public:
      * hold the other elements), their local blocks being kept once per class;
      * KFF is always complete. */
     void assemble() {
-        std::vector<Eigen::Triplet<T>> tM, tTT, tTF, tFT, tFF, tC, tD;
+        std::vector<Eigen::Triplet<T>> tM, tTT, tTF, tFT, tFF, tC, tD, tFFi;
         std::vector<std::shared_ptr<const dmat<T>>> A_rec(elems.size()), S_unit(elems.size());
         std::vector<dmat<T>> S_crit(elems.size());
         std::vector<std::vector<long>> maps(elems.size()), pmaps(elems.size());
@@ -532,6 +547,8 @@ public:
                 auto own = primal_map(e);
                 T w = stab_weight(e);
                 add(*A_rec[e], maps[e], &tFF, skip_cells);
+                if (mf() && !reg)
+                    add(*A_rec[e], maps[e], &tFFi, true);
                 std::shared_ptr<local_data> ld = reg ? cache[cls[e]] : nullptr;
                 dmat<T> stab_irr;
                 const dmat<T>* stab;
@@ -548,6 +565,8 @@ public:
                     stab = &stab_irr;
                 }
                 add(*stab, own, &tFF, skip_cells);
+                if (mf() && !reg)
+                    add(*stab, own, &tFFi, true);
                 /* block-diagonal face part gamma sigma* */
                 add(w * (*S_unit[e]), own, &tD);
             }
@@ -602,9 +621,10 @@ public:
         KTF.resize(NT, NF);   KTF.setFromTriplets(tTF.begin(), tTF.end());
         KFT.resize(NF, NT);   KFT.setFromTriplets(tFT.begin(), tFT.end());
         KFF.resize(NF, NF);   KFF.setFromTriplets(tFF.begin(), tFF.end());
+        KFFi.resize(NF, NF);  KFFi.setFromTriplets(tFFi.begin(), tFFi.end());
         C.resize(NT, NT);     C.setFromTriplets(tC.begin(), tC.end());
         DFF.resize(NF, NF);   DFF.setFromTriplets(tD.begin(), tD.end());
-        tM.clear(); tTT.clear(); tTF.clear(); tFT.clear(); tFF.clear(); tC.clear(); tD.clear();
+        tM.clear(); tTT.clear(); tTF.clear(); tFT.clear(); tFF.clear(); tC.clear(); tD.clear(); tFFi.clear();
 
         /* matrix-free blocks of the classes */
         classes.clear();
@@ -627,6 +647,8 @@ public:
                 cb.Ktt = K.topLeftCorner(nr, nr);
                 cb.Ktf = K.topRightCorner(nr, cb.nf);
                 cb.Kft = K.bottomLeftCorner(cb.nf, nr);
+                if (!first_order)
+                    cb.Kff = K.bottomRightCorner(cb.nf, cb.nf);
                 cb.Mm  = ld.M;
                 cb.Mi  = ld.M.inverse();
                 if (first_order) {
@@ -646,6 +668,24 @@ public:
                     e++;
                 }
                 NT_reg = cell_off[e - 1] + cell_len[e - 1];
+                /* scatter by face unknown */
+                {
+                    std::vector<std::pair<long, size_t>> gi;
+                    for (size_t t = 0; t < cb.face.size(); t++)
+                        if (cb.face[t] >= 0)
+                            gi.emplace_back(cb.face[t], t);
+                    std::sort(gi.begin(), gi.end());
+                    cb.sc_ptr.push_back(0);
+                    for (size_t n = 0; n < gi.size(); n++) {
+                        if (n == 0 || gi[n].first != gi[n-1].first) {
+                            if (n > 0)
+                                cb.sc_ptr.push_back(n);
+                            cb.sc_g.push_back(gi[n].first);
+                        }
+                        cb.sc_idx.push_back(gi[n].second);
+                    }
+                    cb.sc_ptr.push_back(gi.size());
+                }
                 classes.push_back(std::move(cb));
             }
             /* inverse of the mass of the other elements */
@@ -680,23 +720,83 @@ public:
     using map_t  = Eigen::Map<dmat<T>>;
 
     /* gather the face unknowns y of the elements of a class: nf x ne */
+    void gather_faces(const class_blocks& cb, const dvec<T>& y, dmat<T>& Y) const {
+        Y.resize(cb.nf, cb.ne);
+        T* d = Y.data();
+        const long* f = cb.face.data();
+        const T* yy = y.data();
+        long n = long(cb.nf * cb.ne);
+        #pragma omp parallel for schedule(static)
+        for (long t = 0; t < n; t++)
+            d[t] = f[t] < 0 ? T(0) : yy[f[t]];
+    }
+
     dmat<T> gather_faces(const class_blocks& cb, const dvec<T>& y) const {
-        dmat<T> Y(cb.nf, cb.ne);
-        for (size_t j = 0; j < cb.ne; j++)
-            for (size_t i = 0; i < cb.nf; i++) {
-                long g = cb.face[j*cb.nf + i];
-                Y(i, j) = g < 0 ? T(0) : y(g);
-            }
+        dmat<T> Y;
+        gather_faces(cb, y, Y);
         return Y;
     }
 
+    /* y += Y summed by face unknown (parallel over the face unknowns) */
     void scatter_faces(const class_blocks& cb, const dmat<T>& Y, dvec<T>& y) const {
-        for (size_t j = 0; j < cb.ne; j++)
-            for (size_t i = 0; i < cb.nf; i++) {
-                long g = cb.face[j*cb.nf + i];
-                if (g >= 0)
-                    y(g) += Y(i, j);
-            }
+        const T* d = Y.data();
+        T* yy = y.data();
+        long ng = long(cb.sc_g.size());
+        #pragma omp parallel for schedule(static)
+        for (long n = 0; n < ng; n++) {
+            T acc = 0;
+            for (size_t m = cb.sc_ptr[n]; m < cb.sc_ptr[n+1]; m++)
+                acc += d[cb.sc_idx[m]];
+            yy[cb.sc_g[n]] += acc;
+        }
+    }
+
+    /* second order: y = KFF x (matrix-free for the regular elements, if
+     * faster than the assembled KFF, see tune_KFF) */
+    bool kff_mf = true;
+    bool kff_by_blocks() const { return mf() && kff_mf; }
+    void apply_KFF(const dvec<T>& x, dvec<T>& y) const {
+        if (!kff_by_blocks()) {
+            if (KFF_rm.size() > 0)
+                y.noalias() = KFF_rm * x;
+            else
+                y.noalias() = KFF * x;
+            return;
+        }
+        y.noalias() = KFFi * x;
+        for (auto& cb : classes) {
+            gather_faces(cb, x, cb.buf_in);
+            cb.buf_out.resize(cb.nf, cb.ne);
+            cb.buf_out.noalias() = cb.Kff * cb.buf_in;
+            scatter_faces(cb, cb.buf_out, y);
+        }
+    }
+
+    /* Choice of the product by KFF: by blocks or assembled, the faster one
+     * (small blocks and many irregular elements favour the assembled one) */
+    void tune_KFF() {
+        KFF_rm = KFF;
+        if (!mf())
+            return;
+        if (classes.empty()) {
+            kff_mf = false;
+            return;
+        }
+        dvec<T> x = dvec<T>::Random(NF), y(NF);
+        auto time = [&](bool m) {
+            kff_mf = m;
+            apply_KFF(x, y);
+            auto t0 = std::chrono::steady_clock::now();
+            for (int i = 0; i < 5; i++)
+                apply_KFF(x, y);
+            return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        };
+        double t_mf = time(true), t_as = time(false);
+        kff_mf = t_mf < t_as;
+        if (kff_mf)
+            KFF_rm = sparse_rm<T>();
+        std::cout << "         product by KFF: " << (kff_mf ? "by blocks" : "assembled") << " (" << t_mf/5 << " / "
+                  << t_as/5 << " s)" << std::endl;
     }
 
     /* rows of the cell unknowns of K in the cell unknowns (second order: no
@@ -711,8 +811,9 @@ public:
         dvec<T> r = KFTi * x.tail(ni());
         for (auto& cb : classes) {
             cmap_t X(x.data() + cb.off, cb.nc, cb.ne);
-            dmat<T> Y = cb.Kft * X;
-            scatter_faces(cb, Y, r);
+            cb.buf_out.resize(cb.nf, cb.ne);
+            cb.buf_out.noalias() = cb.Kft * X;
+            scatter_faces(cb, cb.buf_out, r);
         }
         return r;
     }
@@ -724,7 +825,8 @@ public:
         r.tail(ni()) = KTFi * y;
         for (auto& cb : classes) {
             map_t R(r.data() + cb.off, cb.nc, cb.ne);
-            R.noalias() = cb.Ktf * gather_faces(cb, y);
+            gather_faces(cb, y, cb.buf_in);
+            R.noalias() = cb.Ktf * cb.buf_in;
         }
         return r;
     }
@@ -779,7 +881,8 @@ public:
             cmap_t X(x.data() + cb.off, cb.nc, cb.ne);
             map_t R(r.data() + cb.off, cb.nc, cb.ne);
             R.noalias() = cb.D * X;
-            R.noalias() -= cb.E * gather_faces(cb, y);
+            gather_faces(cb, y, cb.buf_in);
+            R.noalias() -= cb.E * cb.buf_in;
         }
         return r;
     }
@@ -813,7 +916,7 @@ public:
     /* (M + dt/2 C)^-1 of the leapfrog scheme */
     struct leapfrog_inverse {
         const wave_system& sys;
-        sparse<T> Ainv;
+        sparse_rm<T> Ainv;
         leapfrog_inverse(const wave_system& s, T dt) : sys(s) {
             sparse<T> A = sys.M + (0.5*dt) * sys.C;
             Ainv = group_inverse(A, sys.coupled_groups());

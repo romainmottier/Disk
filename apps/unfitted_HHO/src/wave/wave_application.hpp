@@ -191,8 +191,9 @@ wave_application(const simulation_options& geo, const wave_options& wo)
         auto f = [&](T t, const dvec<T>& y) -> dvec<T> { return op.apply(y) + op.minv(load(t)); };
         dvec<T> y = dvec<T>::Zero(sys.NT);
         erk_tableau<T> tab(4);
+        erk_workspace<T> ws;
         for (size_t n = 0; n < N; n++) {
-            erk_step(tab, f, n*dt, dt, y);
+            erk_step(tab, f, n*dt, dt, y, ws);
             T t = (n+1)*dt;
             if (n % wo.energy_every == 0)
                 efs << t << " " << 0.5 * y.dot(sys.apply_M(y)) << std::endl;
