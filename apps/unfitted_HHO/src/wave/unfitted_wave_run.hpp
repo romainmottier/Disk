@@ -106,6 +106,12 @@ wave_convergence(const simulation_options& geo, const wave_options& wo)
     manufactured_solution<T, DIM> sol(mt);
     sol.polynomial = wo.time_poly;
     sol.zero_start = wo.time_zero;
+    if (wo.sin_zero) {
+        /* a(t) = sin(omega t), b(t) = sin(omega t): zero initial potential
+         * and displacement, only the initial velocities are nonzero */
+        sol.tha = -0.5*M_PI;
+        sol.thb = 0;
+    }
 
     std::cout << "    Formulation " << wo.formulation << ", method "
               << (wo.method == 0 ? "cell agglomeration" : wo.method == 1 ? "polynomial extension" : "none")

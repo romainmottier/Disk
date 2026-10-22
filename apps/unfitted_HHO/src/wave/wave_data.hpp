@@ -81,6 +81,7 @@ struct wave_options {
     bool        dump = false;       // write the description of the elements (2D, elements_l<level>.txt)
     bool        time_poly = true;   // manufactured solution polynomial (true) or sinusoidal in time
     bool        time_zero = true;   // manufactured solution vanishing with its time derivative at t = 0
+    bool        sin_zero = false;   // sinusoidal in time, the fields (not their time derivatives) vanishing at t = 0
     std::string init = "l2";        // second order: initial data by the L2 (local) or Ritz (global) projection
     materials<double> mat;
     size_t      cfl_study = 0;      // 1: estimate the spectral radius of the evolution operator

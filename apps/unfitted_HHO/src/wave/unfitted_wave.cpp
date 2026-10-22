@@ -125,7 +125,11 @@ int main(int argc, char** argv)
             case 1020: wo.fp_tol = std::atof(optarg); break;
             case 1021: wo.fp_max = std::atoi(optarg); break;
             case 1022: wo.cfl_study = std::atoi(optarg); break;
-            case 1023: wo.time_poly = (std::string(optarg) != "sin"); wo.time_zero = (std::string(optarg) == "zero"); break;   // zero (default), poly, sin
+            case 1023:   // zero (default), poly, sin, sin0 (sinusoidal, fields vanishing at t = 0)
+                wo.time_poly = (std::string(optarg) != "sin" && std::string(optarg) != "sin0");
+                wo.time_zero = (std::string(optarg) == "zero");
+                wo.sin_zero = (std::string(optarg) == "sin0");
+                break;
             case 1024: wo.eta_N = std::atof(optarg); break;
             case 1025: wo.eta_M = std::atof(optarg); break;
             case 1026: wo.test = std::atoi(optarg); break;

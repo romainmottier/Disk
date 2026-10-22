@@ -24,8 +24,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 RED, BLUE, BLACK, GREEN, GRAY = '#ac1117', '#1764ab', '#000000', '#238b45', '#666666'
 KSTY = {1: (BLACK, 'o'), 2: (RED, '^'), 3: (BLUE, 'D'), 4: (GREEN, 's')}
 METHODS = (('agglo', '-', 'agglomeration', False), ('ext', '--', 'extension', True))
-FIELDS1 = (r'$\|p-p_{\mathcal{T}}\|$, fluid', r'$\|\mathbf{m}-\mathbf{m}_{\mathcal{T}}\|$, fluid',
-           r'$\|\mathbf{v}-\mathbf{v}_{\mathcal{T}}\|$, solid', r'$\|\mathbb{s}-\mathbb{s}_{\mathcal{T}}\|$, solid')
+FIELDS1 = (r'$\|p-p_{\mathcal{T}}\|$, fluid', r'$\|\mathbf{v}^{\rm F}-\mathbf{v}_{\mathcal{T}}\|$, fluid',
+           r'$\|\mathbf{v}^{\rm S}-\mathbf{v}_{\mathcal{T}}\|$, solid', r'$\|\mathbb{s}-\mathbb{s}_{\mathcal{T}}\|$, solid')
 FIELDS2 = (r'$\|u-u_{\mathcal{T}}\|$, fluid', r'$\|\partial_t u-\partial_t u_{\mathcal{T}}\|$, fluid',
            r'$\|\mathbf{u}-\mathbf{u}_{\mathcal{T}}\|$, solid',
            r'$\|\partial_t\mathbf{u}-\partial_t\mathbf{u}_{\mathcal{T}}\|$, solid')
@@ -191,6 +191,44 @@ def fig_conv2d(res, out, group='conv2d', forms=(1, 2), ks=(1, 2, 3, 4)):
         plt.close(fig)
 
 
+def fig_total(res, out):
+    """convergence of the fully discrete schemes (sinusoidal solution, dt ~ h):
+    L2 error of the primal variables, fluid and solid together"""
+    base = os.path.join(res, 'total')
+    if not os.path.isdir(base):
+        return
+    fig, axes = plt.subplots(1, 2, figsize=(7.0, 3.3))
+    for m, ls, _, op in METHODS:
+        rows = read_errors(os.path.join(base, f'f2_{m}_k3_leapfrog', 'wave_errors.txt'))
+        if len(rows) >= 2:
+            h = [r['h'] for r in rows]
+            e = [math.hypot(r['e'][0], r['e'][2]) for r in rows]
+            curve(axes[0], h, e, KSTY[3][0], KSTY[3][1], ls, op, 'above' if m == 'agglo' else None)
+            if m == 'agglo':
+                ref_slope(axes[0], h[-3:], e[-3:], 2, factor=0.3)
+        for k, sch in ((1, 2), (2, 3), (3, 4)):
+            rows = read_errors(os.path.join(base, f'f1_{m}_k{k}_erk{sch}', 'wave_errors.txt'))
+            if len(rows) >= 2:
+                h = [r['h'] for r in rows]
+                e = [math.hypot(r['e'][0], r['e'][2]) for r in rows]
+                curve(axes[1], h, e, KSTY[k][0], KSTY[k][1], ls, op, 'above' if m == 'agglo' else None)
+                if m == 'agglo':
+                    ref_slope(axes[1], h[-3:], e[-3:], k + 1, factor=0.2)
+    tag(axes[0], 'second order, leapfrog, $k=3$')
+    tag(axes[1], 'first order, ERK$(k+1)$')
+    for ax in axes:
+        ax.set_xlabel('$h$')
+        fix_ticks(ax)
+    axes[0].set_ylabel('$L^2$ error of the primal variables at $T_{\\rm f}$')
+    hs = [Line2D([], [], color=KSTY[k][0], marker=KSTY[k][1], label=f'$k={k}$') for k in (1, 2, 3)]
+    hs += [Line2D([], [], color=GRAY, ls='-', marker='o', mfc=GRAY, label='agglomeration'),
+           Line2D([], [], color=GRAY, ls='--', marker='o', mfc='white', label='extension')]
+    axes[1].legend(handles=hs, loc='lower right', fontsize=6.5)
+    fig.tight_layout()
+    fig.savefig(os.path.join(out, 'conv_total.pdf'))
+    plt.close(fig)
+
+
 def fig_conv3d(res, out):
     for f in (1, 2):
         names = FIELDS1 if f == 1 else FIELDS2
@@ -266,11 +304,12 @@ def fig_ricker(res, out, refdir):
     g6 = ricker_sensors()
     ref = {s: g6.load(refdir, s) for s, _, _ in g6.sensor_points()}
     base = os.path.join(res, 'ricker')
-    # (1) traces: reference and HHO (first and second order, agglomeration, k = 3, N = 40), errors on N = 80
-    fig, axes = plt.subplots(2, 3, figsize=(7.2, 4.6), sharex=True)
+    # traces: reference and HHO (k = 3, N = 40, both formulations and both
+    # stabilizations); bottom: zoom on the late, weaker arrivals
+    fig, axes = plt.subplots(2, 3, figsize=(7.2, 4.6))
     cols = trace_columns(g6)
     t_n = g6.frame()[1]
-    panels = (('Sf', 'p', r'$p$ at $S_1$ (fluid)'), ('Ss', 'vn', r'$\mathbf{v}{\cdot}\mathbf{n}_\Gamma$ at $S_2$ (solid)'),
+    panels = (('Sf', 'p', r'$p$ at $S_1$ (fluid)'), ('Ss', 'vn', r'$\mathbf{v}^{\rm S}{\cdot}\mathbf{n}_\Gamma$ at $S_2$ (solid)'),
               ('Sf2', 'p', r'$p$ at $S_3$ (fluid)'))
 
     def field(a, s, f):
@@ -283,63 +322,34 @@ def fig_ricker(res, out, refdir):
             return np.array(r['vx']) * t_n[0] + np.array(r['vy']) * t_n[1]
         return np.array(r[f])
 
-    from scipy.interpolate import CubicSpline
+    runs = (('f2_agglo_k3_N040', BLUE, '--', 'second order, agglomeration'),
+            ('f2_ext_k3_N040', BLUE, ':', 'second order, extension'),
+            ('f1_agglo_k3_N040', RED, '--', 'first order, agglomeration'),
+            ('f1_ext_k3_N040', RED, ':', 'first order, extension'))
+    zoom = (0.2, g6.T_END)
     for j, (s, f, title) in enumerate(panels):
-        ax = axes[0, j]
         rt, ry = np.array(ref[s]['t']), rfield(ref[s], f)
-        ax.plot(rt, ry, color=BLACK, lw=1.6, label='Gar6more2D')
-        for run, col, ls, lab in (('f1_agglo_k3_N040', RED, '--', 'first order'),
-                                  ('f2_agglo_k3_N040', BLUE, ':', 'second order')):
-            a = load_traces(os.path.join(base, run))
-            if a is not None:
-                ax.plot(a[:, 0], field(a, s, f), color=col, ls=ls, lw=1.2, label=lab)
-        ax.set_title(title)
-        ax = axes[1, j]
-        for run, col, ls, lab in (('f1_agglo_k3_N080', RED, '-', 'first order, agglomeration'),
-                                  ('f1_ext_k3_N080', RED, '--', 'first order, extension'),
-                                  ('f2_agglo_k3_N080', BLUE, '-', 'second order, agglomeration'),
-                                  ('f2_ext_k3_N080', BLUE, '--', 'second order, extension')):
-            a = load_traces(os.path.join(base, run))
-            if a is None:
-                continue
-            sel = a[:, 0] <= g6.T_END - 1e-3
-            y = CubicSpline(rt, ry)(a[sel, 0])
-            ax.semilogy(a[sel, 0], np.maximum(np.abs(field(a, s, f)[sel] - y), 1e-12), color=col, ls=ls, lw=0.9,
-                        label=lab)
-        ax.set_xlabel('$t$')
-        ax.set_ylim(1e-9, 1e-2)
-    axes[0, 0].legend(loc='lower left', fontsize=6)
-    axes[1, 0].legend(loc='lower left', fontsize=5.5)
+        for row in (0, 1):
+            ax = axes[row, j]
+            sel = rt <= g6.T_END
+            ax.plot(rt[sel], ry[sel], color=BLACK, lw=1.8, label='Gar6more2D')
+            for run, col, ls, lab in runs:
+                a = load_traces(os.path.join(base, run))
+                if a is not None:
+                    ax.plot(a[:, 0], field(a, s, f), color=col, ls=ls, lw=1.1, label=lab)
+            if row == 0:
+                ax.set_title(title)
+            else:
+                ax.set_xlim(*zoom)
+                m = (rt >= zoom[0]) & (rt <= zoom[1])
+                lo, hi = ry[m].min(), ry[m].max()
+                ax.set_ylim(lo - 0.1 * (hi - lo), hi + 0.1 * (hi - lo))
+                ax.set_xlabel('$t$')
+    axes[0, 0].legend(loc='upper right', fontsize=5.5)
     tag(axes[0, 2], '$k=3$, $N=40$', loc='upper right')
-    tag(axes[1, 2], 'error, $k=3$, $N=80$', loc='upper right')
+    tag(axes[1, 2], 'zoom', loc='upper right')
     fig.tight_layout()
     fig.savefig(os.path.join(out, 'ricker_traces.pdf'))
-    plt.close(fig)
-
-    # (2) convergence of the relative L2(0,T) error of the traces
-    fig, axes = plt.subplots(1, 2, figsize=(7.0, 3.3), sharey=True)
-    for ax, f, title in ((axes[0], 1, 'first order, ERK$(4)$'), (axes[1], 2, 'second order, leapfrog')):
-        for m, ls, _, op in METHODS:
-            for k in (1, 2, 3):
-                hs, es = [], []
-                for d in sorted(glob.glob(os.path.join(base, f'f{f}_{m}_k{k}_N*'))):
-                    a = load_traces(d)
-                    if a is None:
-                        continue
-                    N = int(d.split('_N')[-1])
-                    hs.append(math.sqrt(2) / N)
-                    es.append(trace_error(a, ref, g6))
-                if len(hs) >= 2:
-                    col, mk = KSTY[k]
-                    curve(ax, hs, es, col, mk, ls, op, 'above' if m == 'agglo' else None)
-                    if m == 'agglo':
-                        ref_slope(ax, hs[-3:], es[-3:], k + 1, factor=0.2)
-        ax.set_xlabel('$h$')
-        tag(ax, title)
-    axes[0].set_ylabel('relative $L^2(0,T)$ error of the traces')
-    legend_k(axes[1], (1, 2, 3))
-    fig.tight_layout()
-    fig.savefig(os.path.join(out, 'ricker_conv.pdf'))
     plt.close(fig)
 
     # (3) snapshots
@@ -380,8 +390,8 @@ def fig_cfl(res, out):
     for tg in ('f1', 'f2', 'f2s'):
         for r in read_cfl(os.path.join(base, f'{tg}_uncut_solid', 'cfl.txt')):
             ref[(tg, r['k'])] = r['a']
-    tags = (('f1', 'first order, ERK$(4)$'), ('f2', r'second order, leapfrog, $\gamma_T=1$'),
-            ('f2s', r'second order, leapfrog, $\gamma_T=3\gamma_T^\star$'))
+    tags = (('f2', r'second order, leapfrog, $\gamma_T=1$'),
+            ('f2s', r'second order, leapfrog, $\gamma_T=3\gamma_T^\star$'), ('f1', 'first order, ERK$(4)$'))
     fig, axes = plt.subplots(1, 3, figsize=(7.2, 2.7), sharey=True)
     for ax, (tg, title) in zip(axes, tags):
         for m, ls, _, op in METHODS:
@@ -403,7 +413,7 @@ def fig_cfl(res, out):
     plt.close(fig)
 
     fig, axes = plt.subplots(1, 3, figsize=(7.2, 2.7))
-    for ax, tg, title in ((axes[0], 'f1', 'first order'), (axes[1], 'f2', r'second order, $\gamma_T=1$')):
+    for ax, tg, title in ((axes[0], 'f2', r'second order, $\gamma_T=1$'), (axes[1], 'f1', 'first order')):
         for m, ls, _, op in METHODS:
             worst = {}
             for th in (0.1, 0.2, 0.3, 0.4, 0.5):
@@ -420,7 +430,7 @@ def fig_cfl(res, out):
         ax.set_ylim(0, 1.05)
     axes[0].set_ylabel('worst case over the cuts')
     ax = axes[2]
-    for tg, ls, title in (('f1', '-', 'first order'), ('f2', '--', 'second order')):
+    for tg, ls, title in (('f2', '--', 'second order'), ('f1', '-', 'first order')):
         worst = {}
         for em in (1, 10, 100, 1000, 10000):
             prefix = f'{tg}_ext' if em == 1000 else f'{tg}_ext_eM{em}'
@@ -432,7 +442,7 @@ def fig_cfl(res, out):
             ax.loglog([w[0] for w in worst[k]], [w[1] for w in worst[k]], color=col, ls=ls, marker=mk,
                       mfc=col if tg == 'f1' else 'white', mec=col)
     ax.set_xlabel(r'$\eta_M$')
-    tag(ax, 'extension: solid first order,\ndashed second order', loc='lower right')
+    tag(ax, 'extension: dashed second order,\nsolid first order', loc='lower right')
     fig.tight_layout()
     fig_legend(fig, (1, 2, 3, 4))
     fig.savefig(os.path.join(out, 'cfl_parameters.pdf'))
@@ -446,7 +456,7 @@ def fig_cut(res, out):
     if not os.path.isdir(base):
         return
     fig, axes = plt.subplots(1, 2, figsize=(7.0, 3.0), sharey=False)
-    for ax, f, (i_f, i_s), title in ((axes[0], 1, (0, 2), 'first order'), (axes[1], 2, (0, 2), 'second order')):
+    for ax, f, (i_f, i_s), title in ((axes[0], 2, (0, 2), 'second order'), (axes[1], 1, (0, 2), 'first order')):
         for m, ls, _, op in METHODS:
             for k in (2, 3):
                 pts = []
@@ -484,7 +494,7 @@ def fig_contrast(res, out):
         return
     ratios = (0.01, 0.1, 1, 10, 100, 1000)
     fig, axes = plt.subplots(1, 3, figsize=(7.2, 2.8))
-    for ax, f, title in ((axes[0], 1, 'first order'), (axes[1], 2, 'second order')):
+    for ax, f, title in ((axes[0], 2, 'second order'), (axes[1], 1, 'first order')):
         for m, ls, _, op in METHODS:
             for k in (1, 2, 3):
                 xs, ef, es = [], [], []
@@ -507,7 +517,7 @@ def fig_contrast(res, out):
     for tg in ('f1', 'f2s'):
         for r in read_cfl(os.path.join(res, 'cfl', f'{tg}_uncut_solid', 'cfl.txt')):
             ref[(tg, r['k'])] = r['a']
-    for f, ls, tg in ((1, '-', 'f1'), (2, '--', 'f2s')):
+    for f, ls, tg in ((2, '--', 'f2s'), (1, '-', 'f1')):
         for k in (1, 2, 3, 4):
             xs, ys = [], []
             for r in ratios:
@@ -559,14 +569,25 @@ def fig_fe(res, out):
                     its.append(list(info.values())[0].get('its', np.nan))
             ax.plot(ks, its, color=col, ls=ls, marker='D', mfc='white' if op else col, mec=col,
                     label=f'{lab}, {"agglomeration" if m == "agglo" else "extension"}')
+    for m, ls, _, op in METHODS:
+        ks, its = [], []
+        for k in (3, 4):
+            info = read_out(os.path.join(res, 'conv2dfe', f'f2_{m}_k{k}', 'out.txt'))
+            if info:
+                lmax = max(l for (kk, l) in info if kk == k)
+                ks.append(k)
+                its.append(info[(k, lmax)].get('its', np.nan))
+        if ks:
+            ax.plot(ks, its, color=GREEN, ls=ls, marker='s', mfc='white' if op else GREEN, mec=GREEN,
+                    label=f'fixed point, quadrangles $N=40$, {"agglomeration" if m == "agglo" else "extension"}')
     ax.set_xlabel('$k$')
     ax.set_ylabel('iterations per face solve (finest mesh)')
     ax.set_xticks((1, 2, 3, 4))
     ax.legend(fontsize=5.5, loc='upper left')
     ax = axes[1]
     base = os.path.join(res, 'eff')
-    for v, col, lab in (('f1', BLACK, 'first order'), ('f2fe', RED, r'second order, $\gamma_T=3\gamma_T^\star$, PCG'),
-                        ('f2direct', BLUE, r'second order, $\gamma_T=1$, factorization')):
+    for v, col, lab in (('f2fe', RED, r'second order, $\gamma_T=3\gamma_T^\star$, PCG'),
+                        ('f2direct', BLUE, r'second order, $\gamma_T=1$, factorization'), ('f1', BLACK, 'first order')):
         for m, ls, _, op in METHODS[:1]:
             for k in (1, 2, 3):
                 d = os.path.join(base, f'{v}_{m}_k{k}')
@@ -577,9 +598,9 @@ def fig_fe(res, out):
                 t = [info[(k, r['l'])]['loop'] for r in rows if (k, r['l']) in info]
                 e = [math.hypot(r['e'][0], r['e'][2]) for r in rows if (k, r['l']) in info]
                 ax.loglog(t, e, color=col, ls=ls, marker=KSTY[k][1], mfc='white' if op else col, mec=col)
-    hs = [Line2D([], [], color=c, label=l) for c, l in ((BLACK, 'first order'),
-                                                          (RED, r'second order, $\gamma_T=3\gamma_T^\star$, PCG'),
-                                                          (BLUE, r'second order, $\gamma_T=1$, factorization'))]
+    hs = [Line2D([], [], color=c, label=l) for c, l in ((RED, r'second order, $\gamma_T=3\gamma_T^\star$, PCG'),
+                                                          (BLUE, r'second order, $\gamma_T=1$, factorization'),
+                                                          (BLACK, 'first order'))]
     hs += [Line2D([], [], color=GRAY, marker=KSTY[k][1], ls='none', label=f'$k={k}$') for k in (1, 2, 3)]
     ax.legend(handles=hs, fontsize=5.5, loc='lower left')
     ax.set_xlabel('wall time of the time loop [s]')
@@ -589,12 +610,95 @@ def fig_fe(res, out):
     plt.close(fig)
 
 
+# ------------------------------------------------------- other interfaces
+
+def level_set_2d(i, X, Y):
+    """2D level sets of the preprocessor (-i 1, 4, 5, 6)"""
+    a = 0.4
+    x, y = X - 0.5, Y - 0.5
+    y0, y1 = math.cos(a) * x + math.sin(a) * y, -math.sin(a) * x + math.cos(a) * y
+    if i == 1:
+        return x**2 + y**2 - (1 / 3)**2 + 0.03 * np.cos(8 * np.arctan2(y, x))
+    if i == 4:
+        return (y0 / 0.36)**2 + (y1 / 0.2)**2 - 1
+    if i == 5:
+        return (y0 / 0.3)**4 + (y1 / 0.3)**4 - 1
+    if i == 6:
+        return (np.sqrt(x**2 + y**2) - 0.3)**2 - 0.12**2
+    raise ValueError(i)
+
+
+GEOM2D = ((1, 'flower', BLACK, 'o'), (4, 'ellipse', RED, '^'), (5, 'rounded square', BLUE, 'D'),
+          (6, 'annulus', GREEN, 's'))
+GEOM3D = ((4, 'ellipsoid', RED, '^'), (5, 'rounded cube', BLUE, 'D'), (6, 'torus', GREEN, 's'))
+
+
+def fig_geom(res, out):
+    base = os.path.join(res, 'geom')
+    if not os.path.isdir(base):
+        return
+    fig = plt.figure(figsize=(7.0, 8.2))
+    gs = fig.add_gridspec(3, 4, height_ratios=(0.55, 1, 1), hspace=0.32, wspace=0.35)
+    n = 400
+    X, Y = np.meshgrid(np.linspace(0, 1, n), np.linspace(0, 1, n))
+    for j, (i, name, col, mk) in enumerate(GEOM2D):
+        ax = fig.add_subplot(gs[0, j])
+        ax.grid(False)
+        phi = level_set_2d(i, X, Y)
+        ax.contourf(X, Y, phi, levels=[-1e9, 0, 1e9], colors=['#f3dfc6', '#dbe9f6'])
+        ax.contour(X, Y, phi, levels=[0], colors=[col], linewidths=1.2)
+        ax.set_aspect('equal')
+        ax.set_xticks([])
+        ax.set_yticks([])
+        ax.set_title(name, fontsize=7.5)
+    for c, (dim, f, title) in enumerate(((2, 2, '2D, second order'), (2, 1, '2D, first order'),
+                                         (3, 2, '3D (hexahedra, $k=2$), second order'),
+                                         (3, 1, '3D (hexahedra, $k=2$), first order'))):
+        ax = fig.add_subplot(gs[1 + c // 2, 2 * (c % 2):2 * (c % 2) + 2])
+        if dim == 2:
+            for i, name, col, mk in GEOM2D:
+                for k, ls in ((2, '-'), (3, '--')):
+                    rows = read_errors(os.path.join(base, f'2d_i{i}_f{f}_k{k}', 'wave_errors.txt'))
+                    if len(rows) < 2:
+                        continue
+                    h = [r['h'] for r in rows]
+                    e = [math.hypot(r['e'][0], r['e'][2]) for r in rows]
+                    curve(ax, h, e, col, mk, ls, k == 3, 'above' if k == 2 else 'below')
+            for k in (2, 3):
+                rows = read_errors(os.path.join(base, f'2d_i1_f{f}_k{k}', 'wave_errors.txt'))
+                if rows:
+                    ref_slope(ax, [r['h'] for r in rows][-3:], [math.hypot(r['e'][0], r['e'][2]) for r in rows][-3:],
+                              k + f, factor=0.15)
+        else:
+            for i, name, col, mk in GEOM3D:
+                rows = []
+                for d in sorted(glob.glob(os.path.join(base, f'3d_i{i}_f{f}_k2_N*'))):
+                    rows += read_errors(os.path.join(d, 'wave_errors.txt'))
+                if len(rows) < 2:
+                    continue
+                h = [r['h'] for r in rows]
+                e = [math.hypot(r['e'][0], r['e'][2]) for r in rows]
+                curve(ax, h, e, col, mk, '-', False, 'above')
+                ref_slope(ax, sorted(h)[:3], [x for _, x in sorted(zip(h, e))][:3], 2 + f, factor=0.3)
+        ax.set_xlabel('$h$')
+        fix_ticks(ax)
+        tag(ax, title)
+    hs = [Line2D([], [], color=c, marker=m, label=nm) for _, nm, c, m in GEOM2D[:1] + GEOM3D]
+    hs += [Line2D([], [], color=GRAY, ls='-', marker='o', label='$k=2$'),
+           Line2D([], [], color=GRAY, ls='--', marker='o', mfc='white', label='$k=3$')]
+    fig.legend(handles=[Line2D([], [], color=c, marker=m, label=nm) for _, nm, c, m in GEOM2D] +
+               [Line2D([], [], color=c, marker=m, label=nm) for _, nm, c, m in GEOM3D] + hs[-2:],
+               loc='upper center', bbox_to_anchor=(0.5, 0.06), ncol=5, fontsize=6.5)
+    fig.savefig(os.path.join(out, 'geometries.pdf'))
+    plt.close(fig)
+
+
 # ------------------------------------------------------------- energy
 
 def fig_energy(res, out, t_off=0.3):
     fig, ax = plt.subplots(1, 2, figsize=(7.0, 2.8))
     cols = {1: RED, 2: BLUE}
-    for f in (1, 2):
+    for f in (2, 1):
         for m, ls, mlab, _ in METHODS:
             p = os.path.join(res, 'energy', f'f{f}_{m}', 'energy.txt')
             if not os.path.exists(p):
@@ -692,6 +796,208 @@ def read_elements(path):
     return cells, itf, elems
 
 
+def level_set_any_2d(i, X, Y):
+    """2D level sets: -i 0 circle, 1/4/5/6 (level_set_2d), 9 tilted line"""
+    if i == 0:
+        return (X - 0.5)**2 + (Y - 0.5)**2 - (1 / 3)**2
+    if i == 9:
+        a = math.radians(20)
+        return -math.sin(a) * (X - 0.5) + math.cos(a) * (Y - 0.48)
+    return level_set_2d(i, X, Y)
+
+
+def fig_meshes2d(res, out):
+    """cut meshes of all the 2D interfaces (N = 20, polynomial extension):
+    solid in orange, fluid in blue, ill-cut subcells darker, interface in black"""
+    panels = (('ext', 0, 'circle (quadrangles)'), ('geo_i0_tri', 0, 'circle (triangles)'), ('geo_i1', 1, 'flower'),
+              ('geo_i4', 4, 'ellipse'), ('geo_i5', 5, 'rounded square'), ('geo_i6', 6, 'annulus'),
+              ('geo_i9', 9, 'tilted line'))
+    fig, axes = plt.subplots(2, 4, figsize=(7.2, 3.9))
+    n = 500
+    X, Y = np.meshgrid(np.linspace(0, 1, n), np.linspace(0, 1, n))
+    for ax, (d, i, title) in zip(axes.flat, panels):
+        ax.grid(False)
+        p = os.path.join(res, 'mesh', d, 'elements_l1.txt')
+        if not os.path.exists(p):
+            ax.axis('off')
+            continue
+        cells, itf, elems = read_elements(p)
+        phi = level_set_any_2d(i, X, Y)
+        solid = phi < 0
+        shade = solid.astype(float)
+        for E in elems:
+            if not E['ill']:
+                continue
+            for m in E['members']:
+                v = cells[m]
+                lo, hi = v.min(axis=0), v.max(axis=0)
+                inc = (X >= lo[0]) & (X <= hi[0]) & (Y >= lo[1]) & (Y <= hi[1]) & (solid == (E['med'] == 'solid'))
+                if len(v) == 3:
+                    # triangle: barycentric test
+                    a, b, c = v
+                    det = (b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1])
+                    l1 = ((b[0] - X) * (c[1] - Y) - (c[0] - X) * (b[1] - Y)) / det
+                    l2 = ((c[0] - X) * (a[1] - Y) - (a[0] - X) * (c[1] - Y)) / det
+                    inc &= (l1 >= 0) & (l2 >= 0) & (l1 + l2 <= 1)
+                shade[inc] = 2.0 + solid[inc]
+        ax.contourf(X, Y, shade, levels=[-0.5, 0.5, 1.5, 2.5, 3.5], colors=['#dbe9f6', '#f3dfc6', '#7fb0dd', '#d99b5a'])
+        for c, v in cells.items():
+            vv = np.vstack([v, v[:1]])
+            ax.plot(vv[:, 0], vv[:, 1], color='0.55', lw=0.3)
+        for E in elems:
+            if E['ill']:
+                for m in E['members']:
+                    vv = np.vstack([cells[m], cells[m][:1]])
+                    ax.plot(vv[:, 0], vv[:, 1], color=RED, lw=0.7)
+        ax.contour(X, Y, phi, levels=[0], colors='k', linewidths=1.0)
+        ax.set_xlim(0, 1)
+        ax.set_ylim(0, 1)
+        ax.set_aspect('equal')
+        ax.set_xticks([])
+        ax.set_yticks([])
+        ax.set_title(title, fontsize=7.5)
+    for ax in axes.flat[len(panels):]:
+        ax.axis('off')
+    fig.tight_layout()
+    fig.savefig(os.path.join(out, 'meshes2d.pdf'))
+    plt.close(fig)
+
+
+def level_set_3d(name, X, Y, Z):
+    x = np.stack([X - 0.5, Y - 0.5, Z - 0.5], axis=-1)
+    if name == 'sphere':
+        return (x**2).sum(axis=-1) - (1 / 3)**2
+    a, b, c = 0.5, 0.3, 0.7
+    Rz = np.array([[math.cos(a), -math.sin(a), 0], [math.sin(a), math.cos(a), 0], [0, 0, 1]])
+    Ry = np.array([[math.cos(b), 0, math.sin(b)], [0, 1, 0], [-math.sin(b), 0, math.cos(b)]])
+    Rx = np.array([[1, 0, 0], [0, math.cos(c), -math.sin(c)], [0, math.sin(c), math.cos(c)]])
+    Q = Rz @ Ry @ Rx
+    y = x @ Q          # y = Q^T x
+    if name == 'ellipsoid':
+        return (y[..., 0] / 0.36)**2 + (y[..., 1] / 0.26)**2 + (y[..., 2] / 0.18)**2 - 1
+    if name == 'rounded cube':
+        return ((y / 0.3)**4).sum(axis=-1) - 1
+    if name == 'torus':
+        rho = np.sqrt(y[..., 0]**2 + y[..., 1]**2)
+        return (rho - 0.28)**2 + y[..., 2]**2 - 0.14**2
+    raise ValueError(name)
+
+
+KUHN = ((0, 1, 3, 7), (0, 1, 5, 7), (0, 2, 3, 7), (0, 2, 6, 7), (0, 4, 5, 7), (0, 4, 6, 7))
+
+
+def iso_surface(name, n=44):
+    """triangles of the zero level set by marching tetrahedra (Kuhn split)"""
+    g = np.linspace(0, 1, n + 1)
+    X, Y, Z = np.meshgrid(g, g, g, indexing='ij')
+    phi = level_set_3d(name, X, Y, Z)
+    P = np.stack([X, Y, Z], axis=-1)
+    corner = [(i, j, k) for i in (0, 1) for j in (0, 1) for k in (0, 1)]
+    tris = []
+    for a in range(n):
+        for b in range(n):
+            sub = phi[a:a + 2, b:b + 2, :]
+            if (sub.min(axis=(0, 1)) > 0).all() or (sub.max(axis=(0, 1)) < 0).all():
+                continue
+            for c in range(n):
+                v = np.array([phi[a + i, b + j, c + k] for i, j, k in corner])
+                if v.min() > 0 or v.max() < 0:
+                    continue
+                pts = np.array([P[a + i, b + j, c + k] for i, j, k in corner])
+                for t in KUHN:
+                    pv, pp = v[list(t)], pts[list(t)]
+                    neg = [q for q in range(4) if pv[q] < 0]
+                    pos = [q for q in range(4) if pv[q] >= 0]
+                    if not neg or not pos:
+                        continue
+
+                    def cut(q, r):
+                        s_ = pv[q] / (pv[q] - pv[r])
+                        return pp[q] + s_ * (pp[r] - pp[q])
+                    if len(neg) == 1 or len(pos) == 1:
+                        o = neg[0] if len(neg) == 1 else pos[0]
+                        others = pos if len(neg) == 1 else neg
+                        tris.append([cut(o, others[0]), cut(o, others[1]), cut(o, others[2])])
+                    else:
+                        q0, q1 = neg
+                        r0, r1 = pos
+                        A, B, C, D = cut(q0, r0), cut(q0, r1), cut(q1, r1), cut(q1, r0)
+                        tris += [[A, B, C], [A, C, D]]
+    return np.array(tris)
+
+
+def cut_cells_3d(name, N, tets=False):
+    """edges of the background cells cut by the interface (sampled sign change)"""
+    s = np.linspace(0, 1, 5)
+    edges = []
+    h = 1.0 / N
+    for a in range(N):
+        for b in range(N):
+            for c in range(N):
+                o = np.array([a, b, c]) * h
+                X, Y, Z = np.meshgrid(o[0] + s * h, o[1] + s * h, o[2] + s * h, indexing='ij')
+                ph = level_set_3d(name, X, Y, Z)
+                if ph.min() > 0 or ph.max() < 0:
+                    continue
+                corners = [o + h * np.array(q) for q in ((0, 0, 0), (0, 0, 1), (0, 1, 0), (0, 1, 1),
+                                                          (1, 0, 0), (1, 0, 1), (1, 1, 0), (1, 1, 1))]
+                if not tets:
+                    for p_ in range(8):
+                        for q_ in range(p_ + 1, 8):
+                            if bin(p_ ^ q_).count('1') == 1:
+                                edges.append((corners[p_], corners[q_]))
+                else:
+                    for t in KUHN:
+                        pts = [corners[q] for q in t]
+                        # keep the tetrahedra cut by the interface
+                        lam = np.linspace(0, 1, 4)
+                        smp = [pts[0] + u * (pts[1] - pts[0]) + v * (pts[2] - pts[0]) + w * (pts[3] - pts[0])
+                               for u in lam for v in lam for w in lam if u + v + w <= 1]
+                        smp = np.array(smp)
+                        ph2 = level_set_3d(name, smp[:, 0], smp[:, 1], smp[:, 2])
+                        if ph2.min() > 0 or ph2.max() < 0:
+                            continue
+                        for p_ in range(4):
+                            for q_ in range(p_ + 1, 4):
+                                edges.append((pts[p_], pts[q_]))
+    return edges
+
+
+def fig_meshes3d(res, out):
+    """3D interfaces with the cells of the background meshes they cut"""
+    from mpl_toolkits.mplot3d.art3d import Poly3DCollection, Line3DCollection
+    panels = (('sphere', 7, False, 'sphere, hexahedra ($N=7$)'), ('sphere', 5, True, 'sphere, tetrahedra ($N=5$)'),
+              ('ellipsoid', 7, False, 'ellipsoid, hexahedra ($N=7$)'),
+              ('rounded cube', 7, False, 'rounded cube, hexahedra ($N=7$)'), ('torus', 7, False, 'torus, hexahedra ($N=7$)'))
+    fig = plt.figure(figsize=(7.2, 4.6))
+    light = np.array([0.4, -0.5, 0.75])
+    light /= np.linalg.norm(light)
+    pos = ((0, 0), (0, 2), (0, 4), (1, 1), (1, 3))
+    gs = fig.add_gridspec(2, 6)
+    for (name, N, tets, title), (r, c) in zip(panels, pos):
+        ax = fig.add_subplot(gs[r, c:c + 2], projection='3d')
+        tris = iso_surface(name)
+        nrm = np.cross(tris[:, 1] - tris[:, 0], tris[:, 2] - tris[:, 0])
+        nrm /= np.maximum(np.linalg.norm(nrm, axis=1)[:, None], 1e-30)
+        shade = 0.35 + 0.65 * np.abs(nrm @ light)
+        base = np.array([0.85, 0.55, 0.25])
+        cols = np.clip(shade[:, None] * base[None, :], 0, 1)
+        ax.add_collection3d(Poly3DCollection(tris, facecolors=cols, edgecolors='none', linewidths=0))
+        ed = cut_cells_3d(name, N, tets)
+        ax.add_collection3d(Line3DCollection(ed, colors=(0.25, 0.35, 0.55, 0.18 if tets else 0.35),
+                                             linewidths=0.25 if tets else 0.35))
+        ax.set_xlim(0.1, 0.9)
+        ax.set_ylim(0.1, 0.9)
+        ax.set_zlim(0.1, 0.9)
+        ax.set_box_aspect((1, 1, 1))
+        ax.view_init(elev=22, azim=-58)
+        ax.set_axis_off()
+        ax.set_title(title, fontsize=7.5, loc='center')
+    fig.subplots_adjust(left=0, right=1, top=0.95, bottom=0, wspace=0, hspace=0.08)
+    fig.savefig(os.path.join(out, 'meshes3d.pdf'), dpi=200)
+    plt.close(fig)
+
+
 def fig_mesh(res, out, box=(0.08, 0.52, 0.08, 0.52), R=1.0/3.0):
     """cut mesh with the agglomerated cells (left) and the pairing of the
     polynomial extension (right); the ill-cut subcells are darker"""
@@ -778,7 +1084,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument('results')
     ap.add_argument('figures')
-    ap.add_argument('--only', default='mesh,conv2d,conv3d,ricker,cfl,cut,contrast,energy,fe,app')
+    ap.add_argument('--only', default='mesh,conv2d,total,conv3d,ricker,cfl,cut,contrast,geom,energy,fe,app')
     ap.add_argument('--gar6more', default=os.path.expanduser('~/Github/Diskpp/wave_work/gar6more/ref_d2.0'))
     a = ap.parse_args()
     os.makedirs(a.figures, exist_ok=True)
@@ -787,6 +1093,8 @@ def main():
     if 'conv2d' in only:
         fig_conv2d(a.results, a.figures)
         fig_conv2d(a.results, a.figures, group='conv2dtri', ks=(1, 2, 3))
+    if 'total' in only:
+        fig_total(a.results, a.figures)
     if 'conv3d' in only:
         fig_conv3d(a.results, a.figures)
     if 'ricker' in only:
@@ -797,14 +1105,19 @@ def main():
         fig_cut(a.results, a.figures)
     if 'contrast' in only:
         fig_contrast(a.results, a.figures)
+    if 'geom' in only:
+        fig_geom(a.results, a.figures)
     if 'energy' in only:
         fig_energy(a.results, a.figures)
     if 'fe' in only:
         fig_fe(a.results, a.figures)
     if 'mesh' in only:
         fig_mesh(a.results, a.figures)
+        fig_meshes2d(a.results, a.figures)
+        fig_meshes3d(a.results, a.figures)
     if 'app' in only:
-        fig_app(a.results, a.figures)
+        fig_app(a.results, a.figures, run='f2_agglo_k3', name='snapshots')
+        fig_app(a.results, a.figures, run='f1_agglo_k3', name='snapshots_f1')
 
 
 if __name__ == '__main__':

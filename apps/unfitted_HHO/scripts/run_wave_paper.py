@@ -56,6 +56,12 @@ def jobs():
     for m in ('agglo', 'ext'):
         add('mesh', m, f'-M 0 -i 0 -K 1 -k 1 -L 1 -l 1 --formulation 1 {method_args(m)} --steps 1 --dump 1', 1.0)
 
+    # cut meshes of the 2D interfaces (figure of the geometries), N = 20,
+    # polynomial extension: flower, ellipse, rounded square, annulus, tilted line
+    for i in (1, 4, 5, 6, 9):
+        add('mesh', f'geo_i{i}', f'-M 0 -i {i} -K 1 -k 1 -L 1 -l 1 --formulation 1 {method_args("ext")} --steps 1 --dump 1', 1.0)
+    add('mesh', 'geo_i0_tri', f'-M 1 -i 0 -K 1 -k 1 -L 1 -l 1 --formulation 1 {method_args("ext")} --steps 1 --dump 1', 1.0)
+
     # 2D convergence: circle, quadrangles 10 2^l, l = 0..4, polynomial in time
     for f in (1, 2):
         for m in ('agglo', 'ext'):
@@ -170,6 +176,19 @@ def jobs():
                         f'--energy-every 20{snap}', 1.0 + 3.0 * (N / 320)**2 * (k + 1)**2 / 16 * (2 if f == 2 else 1),
                         4 if N >= 160 else 1)
 
+    # convergence of the fully discrete schemes: sinusoidal solution in time
+    # (fields vanishing at t = 0), dt proportional to h; second order: leapfrog
+    # (order 2 in time) with k = 3, so that the time error dominates; first
+    # order: degree k with ERK(k+1)
+    for m in ('agglo', 'ext'):
+        add('total', f'f2_{m}_k3_leapfrog',
+            f'-M 0 -i 0 -K 3 -k 3 -L 0 -l 4 --formulation 2 {method_args(m)} --scheme leapfrog --cfl 0.0128 '
+            f'--tf 0.75 --time sin0 --init l2{SET2[m]}', 3.0, 4)
+        for k, s, cfl in ((1, 2, 0.08), (2, 3, 0.047), (3, 4, 0.035)):
+            add('total', f'f1_{m}_k{k}_erk{s}',
+                f'-M 0 -i 0 -K {k} -k {k} -L 0 -l 4 --formulation 1 {method_args(m)} --scheme erk{s} --cfl {cfl} '
+                f'--tf 0.75 --time sin0', 3.0, 4 if k == 3 else 2)
+
     # robustness of the errors with respect to the position of the cuts:
     # the circle swept over one cell of the mesh N = 40 (as the CFL study)
     for f in (1, 2):
@@ -183,10 +202,12 @@ def jobs():
 
     # robustness with respect to the density contrast rho_s / rho_f (wave
     # speeds fixed): errors on the mesh N = 80 and stable time step
+    # (errors for rho_s >= rho_f only: the light solids need a smaller time
+    # step, quantified by the CFL jobs)
     for r in (0.01, 0.1, 1, 10, 100, 1000):
         for f in (1, 2):
             for m in ('agglo', 'ext'):
-                for k in (1, 2, 3):
+                for k in ((1, 2, 3) if r >= 1 else ()):
                     cfl = CFL2D[(f, m)][k] if f == 1 else CFLFE[k]
                     add('contrast', f'f{f}_{m}_k{k}_r{r:g}',
                         f'-M 0 -i 0 -N 80 -L 0 -l 0 -K {k} -k {k} --formulation {f} {method_args(m)} '
