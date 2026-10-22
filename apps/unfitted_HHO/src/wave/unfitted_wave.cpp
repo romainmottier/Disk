@@ -15,7 +15,11 @@
  * stabilization), --rho-f, --c-f, --rho-s, --cp, --cs, --energy, --time poly|zero|sin (time
  * dependence of the manufactured solution), --cfl-study 1,
  * --test 1 (application: Ricker source in the fluid, --src x,y[,z], --f0,
- * --t0, --src-width, --snapshots t1,t2,..., --grid n, --energy-every n).
+ * --t0, --src-width, --snapshots t1,t2,..., --grid n, --energy-every n,
+ * --init-gauss 1 (initial Gaussian pressure instead of the source),
+ * --sensors x,y;x,y;... (time series of the primal fields)).
+ * Interface -i 9: line through (0.5, 0.48) at the angle -R (degrees,
+ * default 20) with the x axis (fluid above).
  * Example (first order, circle, k = 0..3, levels 0..4):
  *   ./unfitted_wave -k 3 -l 4 --formulation 1
  */
@@ -72,6 +76,8 @@ int main(int argc, char** argv)
         {"dump",        required_argument, nullptr, 1035},
         {"matrix-free", required_argument, nullptr, 1036},
         {"init",        required_argument, nullptr, 1037},
+        {"init-gauss",  required_argument, nullptr, 1038},
+        {"sensors",     required_argument, nullptr, 1039},
         {nullptr, 0, nullptr, 0}
     };
 
@@ -140,6 +146,8 @@ int main(int argc, char** argv)
             case 1035: wo.dump = std::atoi(optarg) != 0; break;
             case 1036: wo.matrix_free = std::atoi(optarg) != 0; break;
             case 1037: wo.init = optarg; break;
+            case 1038: wo.init_gauss = std::atoi(optarg) != 0; break;
+            case 1039: wo.sensors = optarg; break;
             default:
                 std::cout << "wrong arguments" << std::endl;
                 return 1;

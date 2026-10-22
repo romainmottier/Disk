@@ -48,7 +48,8 @@ struct simulation_options {
     size_t l_divs = 0;         // -l: space refinement levels
     size_t lv_set = 0;         // -i: 0 circle/sphere, 1 flower (55b), 2 square (2D), 3 flower of ProtoN (2D),
                                //     4 ellipse/ellipsoid, 5 rounded square/cube, 6 annulus/torus,
-                               //     7 flower of the BVC paper, 8 plane (patch test)
+                               //     7 flower of the BVC paper, 8 plane (patch test),
+                               //     9 line through (0.5, 0.48) at the angle -R in degrees (2D, waves)
     size_t degree = 0;         // -k: face degree (cell degree k+1)
     size_t int_refsteps = 8;   // -r: the polyline interface has 2^r segments in each cut cell
 #ifdef HAVE_INTEL_MKL
@@ -290,6 +291,17 @@ public:
                     /* flower of the ProtoN code (- c cos(n theta)), rotated by pi/8 */
                     out << "        Level set function         -i : Flower (ProtoN) with R = " << opts.radius << std::endl;
                     return std::make_shared<flower_level_set<T>>(opts.radius, 0.5, 0.5, 8, 0.03);
+                case 9: {
+                    /* line through (0.5, 0.48), tangent at the angle -R
+                     * (degrees, 20 for the default radius) with the x axis,
+                     * negative side below */
+                    T alpha = (opts.radius == T(1.0/3.0)) ? T(20) : opts.radius;
+                    T a = alpha * M_PI / 180.0;
+                    Eigen::Matrix<T,2,1> n(-std::sin(a), std::cos(a));
+                    out << "        Level set function         -i : Line through (0.5, 0.48) at " << alpha
+                        << " degrees" << std::endl;
+                    return std::make_shared<plane_level_set<T,2>>(n, n(0)*0.5 + n(1)*0.48);
+                }
                 case 2: {
                     T delta = 0.5*std::pow(10.0, -T(opts.square_p));
                     out << "        Level set function         -i : Square with delta = " << delta << std::endl;

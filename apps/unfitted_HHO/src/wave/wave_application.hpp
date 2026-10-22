@@ -1,13 +1,19 @@
 /*
  * Application of the unfitted HHO method for the elasto-acoustic wave
- * equations: a Ricker point source in the fluid, zero initial data,
- * snapshots of the pressure and of the solid velocity sampled on a uniform
- * grid (Cartesian meshes; a plane z = const in 3D), and history of the
- * discrete energy.
+ * equations: a Ricker point source in the fluid, zero initial data (or,
+ * with init_gauss, no source and an initial Gaussian pressure), snapshots of
+ * the pressure and of the solid velocity sampled on a uniform grid
+ * (Cartesian meshes; a plane z = const in 3D), time series at sensors, and
+ * history of the discrete energy.
  *
  * Snapshot files snapshot_<i>.bin: int32 nx, ny, float64 time, then float32
  * arrays (row-major, y slowest) mask (0 fluid, 1 solid, -1 not sampled),
  * pressure (fluid), velocity components (solid).
+ *
+ * Sensors file sensors.txt: one line per time step, t then, for each
+ * sensor, the primal field (p = d_t phi in the fluid, the d components of
+ * the velocity in the solid) of the cell unknowns of the element containing
+ * it (located by the bounding boxes of the mesh cells: Cartesian meshes).
  */
 
 #pragma once
@@ -105,6 +111,91 @@ write_snapshot(const wave_system<Mesh>& sys, const dvec<typename Mesh::coordinat
     ofs.write((const char*)vel.data(), vel.size()*sizeof(float));
 }
 
+/* Sensor: element containing the point and values of its cell basis */
+template<typename T>
+struct sensor {
+    long      elem = -1;
+    size_t    row = 0;     // first primal cell unknown
+    bool      fluid = true;
+    dvec<T>   phi;         // cell basis at the point
+};
+
+template<disk::CutMesh Mesh>
+std::vector<sensor<typename Mesh::coordinate_type>>
+locate_sensors(const wave_system<Mesh>& sys, const std::string& spec)
+{
+    using T = typename Mesh::coordinate_type;
+    static const size_t DIM = Mesh::dimension;
+    const auto& msh = sys.msh;
+    const auto& ls = *msh.level_set_function;
+    std::vector<sensor<T>> out;
+    std::stringstream ss(spec);
+    std::string tok;
+    while (std::getline(ss, tok, ';')) {
+        if (tok.empty())
+            continue;
+        std::stringstream ps(tok);
+        std::string c;
+        typename Mesh::point_type pt;
+        for (size_t d = 0; d < DIM && std::getline(ps, c, ','); d++)
+            pt[d] = std::stod(c);
+        auto side = (ls(pt) < 0) ? disk::location::IN_NEGATIVE_SIDE : disk::location::IN_POSITIVE_SIDE;
+        sensor<T> sn;
+        for (size_t e = 0; e < sys.elems.size() && sn.elem < 0; e++) {
+            const auto& E = sys.elems[e];
+            if (E.side != side)
+                continue;
+            for (auto m : E.members) {
+                auto pts = points(msh, msh[m]);
+                bool inside = true;
+                for (size_t d = 0; d < DIM; d++) {
+                    T lo = pts[0][d], hi = pts[0][d];
+                    for (auto& p : pts) {
+                        lo = std::min(lo, p[d]);
+                        hi = std::max(hi, p[d]);
+                    }
+                    inside = inside && pt[d] >= lo && pt[d] <= hi;
+                }
+                if (inside) {
+                    disk::cut_scalar_basis<Mesh> cb(E.frame, sys.deg.kc);
+                    sn.elem = e;
+                    sn.row = sys.cell_off[e] + sys.dual_len[e];
+                    sn.fluid = (E.med == medium::fluid);
+                    sn.phi = cb.eval_basis(pt);
+                    break;
+                }
+            }
+        }
+        if (sn.elem < 0)
+            throw std::runtime_error("sensor outside the mesh: " + tok);
+        std::cout << "    sensor (" << tok << "): element " << sn.elem << (sn.fluid ? " (fluid)" : " (solid)")
+                  << std::endl;
+        out.push_back(sn);
+    }
+    return out;
+}
+
+template<typename T>
+void
+write_sensors(std::ofstream& ofs, const std::vector<sensor<T>>& sens, const dvec<T>& x, size_t dim, T t)
+{
+    if (sens.empty())
+        return;
+    ofs << t;
+    for (auto& sn : sens) {
+        if (sn.fluid)
+            ofs << " " << sn.phi.dot(x.segment(sn.row, sn.phi.size()));
+        else
+            for (size_t d = 0; d < dim; d++) {
+                T v = 0;
+                for (Eigen::Index b = 0; b < sn.phi.size(); b++)
+                    v += sn.phi(b) * x(sn.row + dim*b + d);
+                ofs << " " << v;
+            }
+    }
+    ofs << "\n";
+}
+
 template<typename Mesh>
 void
 wave_application(const simulation_options& geo, const wave_options& wo)
@@ -137,9 +228,9 @@ wave_application(const simulation_options& geo, const wave_options& wo)
     bopt.cache->face_degree = deg.kf;
     auto elems = (wo.method == 1) ? make_wave_elements_extension(msh, wo.solid_negative, deg.kc, bopt.cache.get())
                                   : make_wave_elements(msh, macros, wo.solid_negative, deg.kc, bopt.cache.get());
-    T h = 0;
+    T h = std::numeric_limits<T>::max();   // smallest diameter (time step)
     for (auto& cl : msh)
-        h = std::max(h, diameter(msh, cl));
+        h = std::min(h, diameter(msh, cl));
     wave_system<cut_mesh_type> sys(msh, std::move(elems), wo, deg, bopt);
     sys.assemble();
 
@@ -160,7 +251,29 @@ wave_application(const simulation_options& geo, const wave_options& wo)
             g(q) = eq.w(q) * gnorm * std::exp(-(eq.pts[q] - src).to_vector().squaredNorm() / (2.0*width*width));
         Fsrc.segment(sys.cell_off[e] + sys.dual_len[e], eq.C.cols()) += eq.C.transpose() * g;
     }
+    if (wo.init_gauss)
+        Fsrc.setZero();
     auto load = [&](T t) -> dvec<T> { return ricker(t, f0, t0) * Fsrc; };
+
+    /* initial Gaussian pressure p = d_t phi, of wavelength lambda = c_f / f0:
+     * equivalent to the point source of Gar6more2D of signature
+     * d/dt exp(-pi^2 f0^2 t^2) */
+    T lam = mt.c_f / wo.f0;
+    auto p0 = [&](const point_type& x) -> T {
+        if (!wo.init_gauss)
+            return 0;
+        return std::exp(-M_PI*M_PI * (x - src).to_vector().squaredNorm() / (lam*lam));
+    };
+    using vec = Eigen::Matrix<T, DIM, 1>;
+    using matd = Eigen::Matrix<T, DIM, DIM>;
+    auto zero_v = [](const point_type&) -> vec { return vec::Zero(); };
+    auto zero_m = [](const point_type&) -> matd { return matd::Zero(); };
+    auto sens = locate_sensors(sys, wo.sensors);
+    std::ofstream sfs;
+    if (!sens.empty()) {
+        sfs.open("sensors.txt");
+        sfs << std::setprecision(12);
+    }
 
     size_t N = wo.steps;
     if (N == 0)
@@ -189,12 +302,14 @@ wave_application(const simulation_options& geo, const wave_options& wo)
     if (wo.formulation == 1) {
         first_order_operator<cut_mesh_type> op(sys);
         auto f = [&](T t, const dvec<T>& y) -> dvec<T> { return op.apply(y) + op.minv(load(t)); };
-        dvec<T> y = dvec<T>::Zero(sys.NT);
+        dvec<T> y = sys.project(p0, zero_v, zero_v, zero_m);
         erk_tableau<T> tab(4);
         erk_workspace<T> ws;
+        write_sensors(sfs, sens, y, DIM, T(0));
         for (size_t n = 0; n < N; n++) {
             erk_step(tab, f, n*dt, dt, y, ws);
             T t = (n+1)*dt;
+            write_sensors(sfs, sens, y, DIM, t);
             if (n % wo.energy_every == 0)
                 efs << t << " " << 0.5 * y.dot(sys.apply_M(y)) << std::endl;
             while (next_snap < snaps.size() && t >= snaps[next_snap] - 0.5*dt) {
@@ -206,7 +321,14 @@ wave_application(const simulation_options& geo, const wave_options& wo)
     else {
         second_order_operator<cut_mesh_type> op(sys, wo.faces == "splitting");
         typename wave_system<cut_mesh_type>::leapfrog_inverse Ainv(sys, dt);
+        /* x0 = 0, x1 = dt v0 + dt^2/2 M^-1 (F(0) - C v0) (Taylor), v0 the
+         * projection of the initial velocity (d_t phi = p0 in the fluid) */
         dvec<T> x0 = dvec<T>::Zero(sys.NT), x1 = x0, x2;
+        dvec<T> v0 = sys.project(p0, zero_v, zero_v, zero_m);
+        if (wo.init_gauss) {
+            x1 = dt * v0 + (0.5*dt*dt) * op.minv(load(0) - sys.C * v0);
+            write_sensors(sfs, sens, v0, DIM, T(0));
+        }
         for (size_t n = 1; n <= N; n++) {
             dvec<T> Sx = op.stiffness(x1);
             dvec<T> rhs = sys.apply_M(2.0*x1 - x0) + (0.5*dt) * (sys.C * x0) + dt*dt * (load(n*dt) - Sx);
@@ -216,10 +338,13 @@ wave_application(const simulation_options& geo, const wave_options& wo)
                 dvec<T> d = (x2 - x1) / dt;
                 efs << t + 0.5*dt << " " << 0.5 * d.dot(sys.apply_M(d)) + 0.5 * x2.dot(Sx) << std::endl;
             }
-            while (next_snap < snaps.size() && t >= snaps[next_snap] - 0.5*dt) {
+            if (!sens.empty() || (next_snap < snaps.size() && t >= snaps[next_snap] - 0.5*dt)) {
                 dvec<T> w = (x2 - x0) / (2.0*dt);   // time derivative at t_n: p = d_t phi, v = d_t u
-                write_snapshot(sys, w, wo.grid, zplane, t, true, snap_name());
-                next_snap++;
+                write_sensors(sfs, sens, w, DIM, t);
+                while (next_snap < snaps.size() && t >= snaps[next_snap] - 0.5*dt) {
+                    write_snapshot(sys, w, wo.grid, zplane, t, true, snap_name());
+                    next_snap++;
+                }
             }
             x0 = x1;
             x1 = x2;

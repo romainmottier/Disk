@@ -74,6 +74,9 @@ struct wave_options {
     std::string snapshots = "";     // application: times of the snapshots, comma separated
     size_t      grid = 800;         // application: snapshot grid (grid x grid points)
     size_t      energy_every = 10;  // application: energy written every n steps
+    bool        init_gauss = false; // application: no source, initial pressure exp(-pi^2 |x - src|^2 / lambda^2),
+                                    //   lambda = c_f / f0 (point source of Gar6more2D, signature d/dt of a Gaussian)
+    std::string sensors = "";       // application: points x,y[,z];x,y[,z];... (primal fields every step, sensors.txt)
     bool        matrix_free = true; // local blocks of the regular elements kept once per class, products by blocks
     bool        dump = false;       // write the description of the elements (2D, elements_l<level>.txt)
     bool        time_poly = true;   // manufactured solution polynomial (true) or sinusoidal in time

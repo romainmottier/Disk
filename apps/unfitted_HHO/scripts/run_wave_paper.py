@@ -147,6 +147,86 @@ def jobs():
         f'--test 1 -M 0 -i 1 -R 0.25 -N 20 -k 3 -l 3 --formulation 2 --method agglo --scheme leapfrog {MAT_APP} '
         f'--src 0.5,0.12 --src-width 0.012 --f0 15 --tf 0.9 --cfl 0.01{SET2["agglo"]} --snapshots {snaps} '
         f'--grid 1000', 3.0, 4)
+    # Ricker wavelet across a straight interface tilted by 20 degrees
+    # (-i 9), initial Gaussian pressure, sensors compared with Gar6more2D
+    # (scripts/wave_gar6more.py; same source, sensors and materials)
+    import wave_gar6more as g6
+    src = '{:.15g},{:.15g}'.format(*g6.source())
+    sens = ';'.join('{:.15g},{:.15g}'.format(*pt) for _, pt, _ in g6.sensor_points())
+    rmat = f'--rho-s {g6.SOLID[0]} --cp {g6.SOLID[1]} --cs {g6.SOLID[2]}'
+    CFLR = {1: {1: 0.13, 2: 0.06, 3: 0.035}, 2: {1: 0.037, 2: 0.02, 3: 0.0128}}
+    for f in (1, 2):
+        for m in ('agglo', 'ext'):
+            for k in (1, 2, 3):
+                for l in range(5):
+                    if f == 2 and k == 3 and l == 4:
+                        continue
+                    N = 20 * 2**l
+                    snap = ' --snapshots 0.1,0.2,0.3 --grid 800' if (f, m, k, l) == (1, 'agglo', 3, 3) else ''
+                    add('ricker', f'f{f}_{m}_k{k}_N{N:03d}',
+                        f'--test 1 -M 0 -i 9 -N 20 -k {k} -l {l} --formulation {f} {method_args(m)} '
+                        f'{"--scheme leapfrog " if f == 2 else ""}{rmat} --init-gauss 1 --f0 {g6.F0} --src {src} '
+                        f'--sensors {sens} --tf {g6.T_END} --cfl {CFLR[f][k]}{SET2[m] if f == 2 else ""} '
+                        f'--energy-every 20{snap}', 1.0 + 3.0 * (N / 320)**2 * (k + 1)**2 / 16 * (2 if f == 2 else 1),
+                        4 if N >= 160 else 1)
+
+    # robustness of the errors with respect to the position of the cuts:
+    # the circle swept over one cell of the mesh N = 40 (as the CFL study)
+    for f in (1, 2):
+        for m in ('agglo', 'ext'):
+            for k in (2, 3):
+                for i, R in enumerate(Rs):
+                    cfl = CFL2D[(f, m)][k] if f == 1 else CFLFE[k]
+                    add('cut', f'f{f}_{m}_k{k}_R{i:02d}',
+                        f'-M 0 -i 0 -R {R:.6f} -N 40 -L 0 -l 0 -K {k} -k {k} --formulation {f} {method_args(m)} '
+                        f'--scheme erk4 --cfl {cfl}{SET2[m] if f == 2 else ""}{TIME}', 1.0)
+
+    # robustness with respect to the density contrast rho_s / rho_f (wave
+    # speeds fixed): errors on the mesh N = 80 and stable time step
+    for r in (0.01, 0.1, 1, 10, 100, 1000):
+        for f in (1, 2):
+            for m in ('agglo', 'ext'):
+                for k in (1, 2, 3):
+                    cfl = CFL2D[(f, m)][k] if f == 1 else CFLFE[k]
+                    add('contrast', f'f{f}_{m}_k{k}_r{r:g}',
+                        f'-M 0 -i 0 -N 80 -L 0 -l 0 -K {k} -k {k} --formulation {f} {method_args(m)} '
+                        f'--rho-s {r:g} --scheme erk4 --cfl {cfl}{SET2[m] if f == 2 else ""}{TIME}', 2.0,
+                        4 if k == 3 else 1)
+                for i, R in enumerate(Rs[::5]):
+                    sd = (' --gamma-factor 3 --gamma-local 1' + (' --split-dep 2' if m == 'ext' else '')) if f == 2 else ''
+                    add('contrast', f'cfl_f{f}_{m}_r{r:g}_R{i:02d}',
+                        f'-M 0 -i 0 -R {R:.6f} -N 40 -L 0 -l 0 -K 1 -k 4 --formulation {f} {method_args(m)} '
+                        f'--rho-s {r:g}{sd} --cfl-study 1', 0.6)
+    # other interfaces (polynomial extension): 2D flower, ellipse, rounded
+    # square, annulus (quadrangles, local refinement of the cells cut twice),
+    # 3D ellipsoid, rounded cube, torus (hexahedra)
+    for i in (1, 4, 5, 6):
+        for f in (1, 2):
+            for k in (2, 3):
+                cfl = CFL2D[(f, 'ext')][k] if f == 1 else CFLFE[k]
+                add('geom', f'2d_i{i}_f{f}_k{k}',
+                    f'-M 0 -i {i} -K {k} -k {k} -L 0 -l 4 --formulation {f} {method_args("ext")} '
+                    f'--scheme erk4 --cfl {cfl}{SET2["ext"] if f == 2 else ""}{TIME}', 4.0, 4)
+    for i in (4, 5, 6):
+        for f in (1, 2):
+            for N in (4, 5, 7, 10):
+                cfl = round(0.6 * (CFL2D[(f, 'ext')][2] if f == 1 else CFLFE[2]), 4)
+                add('geom', f'3d_i{i}_f{f}_k2_N{N:02d}',
+                    f'-M 3 -i {i} -N {N} -L 0 -l 0 -K 2 -k 2 --formulation {f} {method_args("ext")} '
+                    f'--scheme erk4 --cfl {cfl}{SET2["ext"] if f == 2 else ""}{TIME}', 3.0, 4 if N >= 7 else 1)
+
+    # cost: error against wall time on one thread, one computation at a time
+    # (run alone: --groups eff --jobs 1); first order (ERK(4)), second order
+    # fully explicit (ERK(4), faces by D-PCG) and with gamma = 1 and a
+    # factorization of KFF (Pardiso), for the larger time step it allows
+    CFLG1 = {1: 0.07, 2: 0.037, 3: 0.024}
+    for m in ('agglo', 'ext'):
+        for k in (1, 2, 3):
+            for v, fargs in (('f1', f'--formulation 1 --cfl {CFL2D[(1, m)][k]}'),
+                             ('f2fe', f'--formulation 2 --cfl {CFLFE[k]}{SET2[m]}'),
+                             ('f2direct', f'--formulation 2 --cfl {CFLG1[k]} --faces direct')):
+                add('eff', f'{v}_{m}_k{k}',
+                    f'-M 0 -i 0 -K {k} -k {k} -L 0 -l 3 {fargs} {method_args(m)} --scheme erk4{TIME}', 3.0, 1)
     return J
 
 
@@ -191,7 +271,7 @@ def run(J, binary, outdir, nmax, mem_budget, thr_budget=22):
                     continue
                 except (OSError, ValueError, IndexError):
                     pass
-            for fn in ('cfl.txt', 'wave_errors.txt', 'energy.txt'):
+            for fn in ('cfl.txt', 'wave_errors.txt', 'energy.txt', 'sensors.txt'):
                 if os.path.exists(os.path.join(d, fn)):
                     os.remove(os.path.join(d, fn))
             open(os.path.join(d, 'args.txt'), 'w').write(args + '\n')

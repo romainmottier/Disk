@@ -143,9 +143,13 @@ wave_convergence(const simulation_options& geo, const wave_options& wo)
             for (auto& E : elems)
                 n_ill += E.ill_cut ? 1 : 0;
 
-            T h = 0;
-            for (auto& cl : msh)
+            /* h: largest diameter (convergence); the time step uses the
+             * smallest one (locally refined meshes) */
+            T h = 0, hmin = std::numeric_limits<T>::max();
+            for (auto& cl : msh) {
                 h = std::max(h, diameter(msh, cl));
+                hmin = std::min(hmin, diameter(msh, cl));
+            }
             size_t ncut = 0;
             for (auto& cl : msh)
                 if (disk::is_cut(msh, cl))
@@ -213,7 +217,7 @@ wave_convergence(const simulation_options& geo, const wave_options& wo)
             /* time step */
             size_t N = wo.steps;
             if (N == 0)
-                N = std::max<size_t>(1, std::ceil(wo.tf * mt.c_max() / (wo.cfl * h)));
+                N = std::max<size_t>(1, std::ceil(wo.tf * mt.c_max() / (wo.cfl * hmin)));
             T dt = wo.tf / N;
 
             /* exact fields at time t */
