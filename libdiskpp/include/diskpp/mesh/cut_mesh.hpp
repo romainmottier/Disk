@@ -1920,7 +1920,7 @@ cut_once_violations(const Mesh& msh, const typename Mesh::level_set_type& ls,
 template<CutMesh MeshType>
 typename MeshType::cell_type
 find_good_neighbor(const MeshType& msh, const typename MeshType::cell_type cl, const location where,
-                   bool largest_subcell = false, bool chain = false) {
+                   bool largest_subcell = false, bool chain = false, bool closest_ties = false) {
 
     typename MeshType::cell_type best_neigh = cl;
 
@@ -1934,8 +1934,20 @@ find_good_neighbor(const MeshType& msh, const typename MeshType::cell_type cl, c
     typename MeshType::coordinate_type area = 1000000;
 
     // exact ties (symmetric configurations) are broken in favor of the first
-    // candidate, independently of the round-off errors
+    // candidate, independently of the round-off errors; with closest_ties, in
+    // favor of the candidate whose barycenter is the closest (in 3D, many
+    // ill-cut cells only find uncut neighbors through a vertex, all of the
+    // same measure: the first one would collect many dependents)
     auto tol = 1e-12 * measure(msh, cl);
+    auto bar_cl = barycenter(msh, cl);
+    typename MeshType::coordinate_type best_dist = 0;
+    auto better = [&](const typename MeshType::cell_type& cl_n, typename MeshType::coordinate_type m) {
+        auto d = (barycenter(msh, cl_n) - bar_cl).to_vector().norm();
+        bool b = (m < area - tol) || (closest_ties && best_neigh != cl && m <= area + tol && d < best_dist);
+        if (b)
+            best_dist = d;
+        return b;
+    };
 
     // measure of the part of a neighbor in other_where. As in ProtoN, the
     // measure of an uncut neighbor is its whole measure, whatever its side,
@@ -1964,7 +1976,7 @@ find_good_neighbor(const MeshType& msh, const typename MeshType::cell_type cl, c
             continue;
 
         // search for the "best" neighbor -> the one with the smallest volume in other_where
-        if( other_measure(cl_n) < area - tol )
+        if (better(cl_n, other_measure(cl_n)))
         {
             area = other_measure(cl_n);
             best_neigh = cl_n;
@@ -1984,7 +1996,7 @@ find_good_neighbor(const MeshType& msh, const typename MeshType::cell_type cl, c
                 continue;
 
             // search for the "best" neighbor -> the one with the smallest volume
-            if( other_measure(cl_n) < area - tol ) {
+            if (better(cl_n, other_measure(cl_n))) {
                 area = other_measure(cl_n);
                 best_neigh = cl_n;
             }
@@ -2233,7 +2245,7 @@ output_agglo_lists_step4(Mesh& msh, std::vector<int> table_neg, std::vector<int>
 template<CutMesh Mesh>
 void
 make_pairing_tables(Mesh& msh, std::vector<int>& table_neg, std::vector<int>& table_pos, bool output_pairing = false,
-                    bool largest_subcell = false, bool chain = false) {
+                    bool largest_subcell = false, bool chain = false, bool closest_ties = false) {
 
     // Initiate lists to store the pairing infos
     size_t nb_cells = msh.cells_size();
@@ -2271,7 +2283,7 @@ make_pairing_tables(Mesh& msh, std::vector<int>& table_neg, std::vector<int>& ta
             if (targeted[cl_id])
                 continue;
 
-            typename Mesh::cell_type best_neigh = find_good_neighbor(msh, cl, where, largest_subcell, chain);
+            typename Mesh::cell_type best_neigh = find_good_neighbor(msh, cl, where, largest_subcell, chain, closest_ties);
 
             // prepare agglomeration of cells cl and best_neigh
             size_t offset1 = cl_id;
@@ -2336,7 +2348,8 @@ make_pairing_tables(Mesh& msh, std::vector<int>& table_neg, std::vector<int>& ta
 
 template<CutMesh Mesh>
 void
-make_polynomial_extension(Mesh& msh, bool output_pairing = false, bool largest_subcell = false) {
+make_polynomial_extension(Mesh& msh, bool output_pairing = false, bool largest_subcell = false,
+                          bool closest_ties = false) {
 
     // Reset any previous pairing
     for (auto& ccd : msh.cut_cell_data) {
@@ -2347,7 +2360,7 @@ make_polynomial_extension(Mesh& msh, bool output_pairing = false, bool largest_s
 
     std::vector<int> table_neg, table_pos;
     size_t nb_cells = msh.cells_size();
-    make_pairing_tables(msh, table_neg, table_pos, output_pairing, largest_subcell);
+    make_pairing_tables(msh, table_neg, table_pos, output_pairing, largest_subcell, false, closest_ties);
 
     ///////////////////////////////////////////////////////////////////////////// STEP 4
     // ALL BAD CUT CELLS MUST POINT TOWARDS A CELL
@@ -2417,12 +2430,13 @@ struct cut_agglomeration {
 
 template<CutMesh Mesh>
 cut_agglomeration
-make_cell_agglomeration(Mesh& msh, bool output_agglomeration = false, bool largest_subcell = false) {
+make_cell_agglomeration(Mesh& msh, bool output_agglomeration = false, bool largest_subcell = false,
+                        bool closest_ties = false) {
 
     size_t nb_cells = msh.cells_size();
 
     std::vector<int> table_neg, table_pos;
-    make_pairing_tables(msh, table_neg, table_pos, output_agglomeration, largest_subcell, true);
+    make_pairing_tables(msh, table_neg, table_pos, output_agglomeration, largest_subcell, true, closest_ties);
 
     std::vector<std::vector<size_t>> cell_faces(nb_cells);
     for (auto& cl : msh) {

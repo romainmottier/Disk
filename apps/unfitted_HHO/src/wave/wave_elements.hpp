@@ -14,7 +14,9 @@
 #pragma once
 
 #include <map>
+#include <set>
 #include <memory>
+#include <string>
 #include <vector>
 
 #include <Eigen/Dense>
@@ -35,6 +37,7 @@ struct wave_element {
 
     disk::location                              side;
     medium                                      med;
+    int                                         mat = 0;     // solid: material (1: second solid, problem solid2)
     std::vector<size_t>                         members;     // cells, of which the part on "side"
     std::vector<std::pair<face_type, size_t>>   faces;       // boundary faces with a part on "side", owner cell
     std::vector<size_t>                         cut_members; // members cut by the interface
@@ -48,6 +51,9 @@ struct wave_element {
     bool                                        ill_cut = false;
     long                                        partner = -1;
     std::vector<size_t>                         dependents;
+    /* thin subcells tied to this element by the mass stabilization only
+     * (add_mass_partners) */
+    std::vector<size_t>                         mass_dependents;
 };
 
 /* Does the face fc have a part on the side "side"? */
@@ -131,7 +137,8 @@ make_wave_elements(const Mesh& msh, const std::vector<macro_cell<Mesh>>& macros,
 template<disk::CutMesh Mesh>
 std::vector<wave_element<Mesh>>
 make_wave_elements_extension(const Mesh& msh, bool solid_negative, size_t degree,
-                             disk::cut_basis_cache<typename Mesh::coordinate_type, Mesh::dimension>* cache)
+                             disk::cut_basis_cache<typename Mesh::coordinate_type, Mesh::dimension>* cache,
+                             bool cluster_h = false, int pair_ring = 1)
 {
     std::vector<wave_element<Mesh>> elems;
     auto solid_side = solid_negative ? disk::location::IN_NEGATIVE_SIDE : disk::location::IN_POSITIVE_SIDE;
@@ -192,7 +199,271 @@ make_wave_elements_extension(const Mesh& msh, bool solid_negative, size_t degree
         E.partner = it->second;
         elems[it->second].dependents.push_back(e);
     }
+    if (pair_ring == 2) {
+        /* test of the proximity assumption (not a method): each dependent is
+         * re-paired with the well-cut subcell of largest relative measure that
+         * shares a face with its partner but not with itself */
+        std::map<std::pair<size_t, int>, std::vector<size_t>> by_face;
+        for (size_t e = 0; e < elems.size(); e++)
+            for (auto& fm : elems[e].faces)
+                by_face[{offset(msh, fm.first), elems[e].side == disk::location::IN_POSITIVE_SIDE ? 1 : 0}].push_back(e);
+        auto neighbors = [&](size_t e) {
+            std::set<size_t> n;
+            for (auto& fm : elems[e].faces)
+                for (auto p : by_face[{offset(msh, fm.first), elems[e].side == disk::location::IN_POSITIVE_SIDE ? 1 : 0}])
+                    if (p != e)
+                        n.insert(p);
+            return n;
+        };
+        auto frac = [&](size_t e) {
+            typename Mesh::coordinate_type m = 0;
+            for (auto c : elems[e].members)
+                m += measure(msh, msh[c]);
+            return elems[e].measure / m;
+        };
+        for (auto& E : elems)
+            E.dependents.clear();
+        for (size_t e = 0; e < elems.size(); e++) {
+            auto& E = elems[e];
+            if (!E.ill_cut)
+                continue;
+            auto ns = neighbors(e);
+            long best = -1;
+            for (auto p : neighbors(E.partner))
+                if (p != e && !ns.count(p) && !elems[p].ill_cut && (best < 0 || frac(p) > frac(best)))
+                    best = p;
+            if (best >= 0)
+                E.partner = best;
+            elems[E.partner].dependents.push_back(e);
+        }
+    }
+    if (cluster_h) {
+        /* the elements of a cluster (a subcell and its dependents) take the
+         * diameter of the union of their cells, as an agglomerated cell */
+        for (auto& E : elems) {
+            if (E.dependents.empty())
+                continue;
+            std::vector<typename Mesh::point_type> pts;
+            auto add_pts = [&](const wave_element<Mesh>& F) {
+                for (auto c : F.members)
+                    for (auto& p : points(msh, msh[c]))
+                        pts.push_back(p);
+            };
+            add_pts(E);
+            for (auto d : E.dependents)
+                add_pts(elems[d]);
+            typename Mesh::coordinate_type h = 0;
+            for (size_t i = 0; i < pts.size(); i++)
+                for (size_t j = i + 1; j < pts.size(); j++)
+                    h = std::max(h, (pts[i] - pts[j]).to_vector().norm());
+            E.h = h;
+            for (auto d : E.dependents)
+                elems[d].h = h;
+        }
+    }
     return elems;
+}
+
+/* Mass stabilization of the thin elements (any stabilization of the
+ * ill-cut cells): every element whose part on its side has a relative
+ * measure below theta_mass, and which is not ill-cut (it may be the partner
+ * of ill-cut subcells), is tied
+ * by the mass stabilization only to the neighbor element on the same side
+ * sharing a face (or else a vertex, staircase of cut cells) of largest
+ * relative measure, provided it is at least theta_mass and has no partner
+ * itself. The thin well-cut parts then no longer restrict the time step of
+ * explicit schemes. */
+template<disk::CutMesh Mesh>
+void
+add_mass_partners(const Mesh& msh, std::vector<wave_element<Mesh>>& elems, double theta_mass,
+                  bool cluster = false, bool fat_own = true)
+{
+    using T = typename Mesh::coordinate_type;
+    if (theta_mass <= 0)
+        return;
+    /* the element with its dependent ill-cut subcells (cluster: a partner
+     * of the polynomial extension is thin if its cluster is, as the
+     * agglomerated cell of the same subcells) */
+    auto group = [&](size_t e) {
+        std::vector<size_t> g{e};
+        if (cluster)
+            g.insert(g.end(), elems[e].dependents.begin(), elems[e].dependents.end());
+        return g;
+    };
+    auto fraction = [&](size_t e) {
+        T m = 0, mi = 0;
+        for (auto d : group(e)) {
+            for (auto c : elems[d].members)
+                m += measure(msh, msh[c]);
+            mi += elems[d].measure;
+        }
+        return mi / m;
+    };
+    /* elements sharing each (face, side) */
+    std::map<std::pair<size_t, int>, std::vector<size_t>> by_face;
+    for (size_t e = 0; e < elems.size(); e++)
+        for (auto& fm : elems[e].faces)
+            if (!msh.is_boundary(fm.first))
+                by_face[{offset(msh, fm.first), elems[e].side == disk::location::IN_POSITIVE_SIDE ? 1 : 0}].push_back(e);
+    std::vector<T> frac(elems.size()), own(elems.size());
+    for (size_t e = 0; e < elems.size(); e++) {
+        frac[e] = fraction(e);
+        T m = 0;
+        for (auto c : elems[e].members)
+            m += measure(msh, msh[c]);
+        own[e] = elems[e].measure / m;
+    }
+    /* do two elements (with their dependents) have cells sharing a vertex? */
+    auto touch = [&](size_t ea, size_t eb) {
+        for (auto da : group(ea))
+        for (auto db : group(eb))
+        for (auto a : elems[da].members)
+            for (auto b : elems[db].members) {
+                auto pa = points(msh, msh[a]);
+                auto pb = points(msh, msh[b]);
+                T tol = 1e-10 * diameter(msh, msh[a]);
+                for (auto& x : pa)
+                    for (auto& y : pb)
+                        if ((x - y).to_vector().norm() <= tol)
+                            return true;
+            }
+        return false;
+    };
+    size_t added = 0, diagonal = 0, second = 0, none = 0;
+    for (size_t e = 0; e < elems.size(); e++) {
+        auto& E = elems[e];
+        if (E.partner >= 0 || E.ill_cut || frac[e] >= theta_mass)
+            continue;
+        /* a fat neighbor: its own subcell is fat (it carries the mass that
+         * controls the thin element), whether it has dependents or not; with
+         * cluster == false, the elements tied to another one are excluded */
+        auto ok = [&](size_t p) {
+            if (p == e || elems[p].ill_cut)
+                return false;
+            if (cluster && fat_own)
+                return own[p] >= theta_mass;
+            return elems[p].partner < 0 && frac[p] >= theta_mass;
+        };
+        auto score = [&](size_t p) { return (cluster && fat_own) ? own[p] : frac[p]; };
+        long best = -1;
+        std::vector<size_t> ring;   // face neighbors
+        for (auto d : group(e))
+        for (auto& fm : elems[d].faces) {
+            if (msh.is_boundary(fm.first))
+                continue;
+            auto it = by_face.find({offset(msh, fm.first), E.side == disk::location::IN_POSITIVE_SIDE ? 1 : 0});
+            for (auto p : it->second) {
+                if (p != e)
+                    ring.push_back(p);
+                if (ok(p) && (best < 0 || score(p) > score(best)))
+                    best = p;
+            }
+        }
+        if (best < 0) {
+            /* no face neighbor large enough (staircase of cut cells): the
+             * neighbors through a vertex, reached through the face neighbors */
+            for (auto n : ring)
+                for (auto& fm : elems[n].faces) {
+                    if (msh.is_boundary(fm.first))
+                        continue;
+                    auto it = by_face.find({offset(msh, fm.first), E.side == disk::location::IN_POSITIVE_SIDE ? 1 : 0});
+                    for (auto p : it->second)
+                        if (ok(p) && (best < 0 || score(p) > score(best)) && touch(e, p))
+                            best = p;
+                }
+            if (best >= 0)
+                diagonal++;
+        }
+        if (best < 0) {
+            /* none through a vertex either (coarse simplicial meshes, where all
+             * the neighbors of a cut cell can be cut): the fat elements of the
+             * second ring, the neighbors of the face neighbors */
+            for (auto n : ring)
+                for (auto& fm : elems[n].faces) {
+                    if (msh.is_boundary(fm.first))
+                        continue;
+                    auto it = by_face.find({offset(msh, fm.first), E.side == disk::location::IN_POSITIVE_SIDE ? 1 : 0});
+                    for (auto p : it->second)
+                        if (ok(p) && (best < 0 || score(p) > score(best)))
+                            best = p;
+                }
+            if (best >= 0)
+                second++;
+        }
+        if (best < 0) {
+            /* none in the second ring either (coarse tetrahedral meshes, large
+             * agglomerated cells): breadth-first search through the faces, up
+             * to four rings, the closest fat element being taken */
+            std::set<size_t> seen(ring.begin(), ring.end());
+            seen.insert(e);
+            std::vector<size_t> front(ring.begin(), ring.end());
+            for (size_t r = 0; r < 4 && best < 0; r++) {
+                std::vector<size_t> next;
+                for (auto n : front)
+                    for (auto& fm : elems[n].faces) {
+                        if (msh.is_boundary(fm.first))
+                            continue;
+                        auto it = by_face.find({offset(msh, fm.first),
+                                                E.side == disk::location::IN_POSITIVE_SIDE ? 1 : 0});
+                        for (auto p : it->second)
+                            if (seen.insert(p).second)
+                                next.push_back(p);
+                    }
+                for (auto p : next)
+                    if (ok(p) && (best < 0 || score(p) > score(best)))
+                        best = p;
+                front = next;
+            }
+            if (best >= 0)
+                second++;
+        }
+        if (best < 0) {
+            none++;
+            continue;
+        }
+        E.partner = best;
+        elems[best].mass_dependents.push_back(e);
+        added++;
+    }
+    std::cout << "         mass stabilization of the small elements (theta_mass = " << theta_mass << "): " << added
+              << " elements (" << diagonal << " through a vertex, " << second << " in the second or further rings), " << none
+              << " without fat neighbor" << std::endl;
+}
+
+/* Media of the problem (wave_options::problem): coupled (the elements of
+ * the fluid side are fluid), free (the elements of the fluid side are
+ * removed: void, free surface on Gamma) or solid2 (they are made of the
+ * second solid). Called before add_mass_partners. */
+template<disk::CutMesh Mesh>
+void
+set_problem_media(std::vector<wave_element<Mesh>>& elems, const std::string& problem)
+{
+    if (problem == "solid2") {
+        for (auto& E : elems)
+            if (E.med == medium::fluid) {
+                E.med = medium::solid;
+                E.mat = 1;
+            }
+        return;
+    }
+    if (problem != "free")
+        return;
+    std::vector<long> inv(elems.size(), -1);
+    std::vector<wave_element<Mesh>> kept;
+    for (size_t e = 0; e < elems.size(); e++)
+        if (elems[e].med == medium::solid) {
+            inv[e] = kept.size();
+            kept.push_back(std::move(elems[e]));
+        }
+    for (auto& E : kept) {
+        if (E.partner >= 0)
+            E.partner = inv[E.partner];
+        for (auto& d : E.dependents)
+            d = inv[d];
+        for (auto& d : E.mass_dependents)
+            d = inv[d];
+    }
+    elems = std::move(kept);
 }
 
 /* Symmetric matrices E_c, orthonormal for the Frobenius product: the

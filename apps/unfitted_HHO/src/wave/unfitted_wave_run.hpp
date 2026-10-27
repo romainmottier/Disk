@@ -38,7 +38,7 @@ public:
 /* Spectral radius of the operator x -> A(x) by the power method:
  * |A^n x|^(1/n), n iterations */
 template<typename T, typename Op>
-T spectral_radius(const Op& A, size_t n_unknowns, size_t iterations = 400)
+T spectral_radius(const Op& A, size_t n_unknowns, size_t iterations = 400, dvec<T>* mode = nullptr)
 {
     dvec<T> x = dvec<T>::Random(n_unknowns);
     x /= x.norm();
@@ -54,7 +54,97 @@ T spectral_radius(const Op& A, size_t n_unknowns, size_t iterations = 400)
         x = y / r;
     }
     (void)last;
+    if (mode)
+        *mode = x;
     return std::exp(logsum / (iterations - iterations/2));
+}
+
+/* Elements on which the dominant mode x (cell unknowns) concentrates: share of
+ * |x|^2 per element, with the geometry of the element (CFL debugging) */
+template<typename Sys, typename Msh>
+void
+print_mode_localization(const Sys& sys, const Msh& msh, const dvec<typename Sys::scalar_type>& x, size_t top = 5)
+{
+    using T = typename Sys::scalar_type;
+    std::vector<std::pair<T, size_t>> share;
+    T tot = x.squaredNorm();
+    for (size_t e = 0; e < sys.elems.size(); e++)
+        share.push_back({x.segment(sys.cell_off[e], sys.cell_len[e]).squaredNorm() / tot, e});
+    std::sort(share.begin(), share.end(), [](auto& a, auto& b) { return a.first > b.first; });
+    for (size_t i = 0; i < std::min(top, share.size()); i++) {
+        size_t e = share[i].second;
+        const auto& E = sys.elems[e];
+        T cellm = 0;
+        for (auto m : E.members)
+            cellm += measure(msh, msh[m]);
+        std::cout << "         mode: element " << e << " share " << share[i].first
+                  << (E.med == medium::fluid ? " fluid" : " solid") << " cells " << E.members.size()
+                  << " cut " << E.cut_members.size() << " fraction " << E.measure / cellm
+                  << (E.ill_cut ? " ill-cut" : "") << " dependents " << E.dependents.size()
+                  << " partner " << E.partner << " h " << E.h << std::endl;
+    }
+}
+
+/* Split of the Rayleigh quotient a(z, z) / m(z, z) of the dominant mode z = (x,
+ * xF) of the second-order formulation by term and by element (CFL
+ * debugging, needs the terms recorded by the assembly with UWAVE_MODE) */
+template<typename Sys, typename Msh>
+void
+print_rayleigh_split(const Sys& sys, const Msh& msh, const dvec<typename Sys::scalar_type>& x,
+                     const dvec<typename Sys::scalar_type>& xF, size_t top = 8)
+{
+    using T = typename Sys::scalar_type;
+    const char* names[6] = {"rec", "stab", "sN", "mass", "massExt", "massSmall"};
+    dvec<T> z(sys.NT + sys.NF);
+    z.head(sys.NT) = x;
+    z.tail(sys.NF) = xF;
+    std::vector<std::array<T, 6>> per(sys.elems.size());
+    for (auto& p : per)
+        p.fill(0);
+    std::array<T, 6> tot;
+    tot.fill(0);
+    for (auto& t : sys.dbg_terms) {
+        dvec<T> v(t.map.size());
+        for (size_t i = 0; i < t.map.size(); i++)
+            v(i) = t.map[i] < 0 ? T(0) : z(t.map[i]);
+        T c = v.dot(t.L * v);
+        per[t.e][t.type] += c;
+        tot[t.type] += c;
+    }
+    T en = tot[0] + tot[1] + tot[2], ms = tot[3] + tot[4] + tot[5];
+    std::cout << "         rayleigh: " << en / ms << " = (rec " << tot[0] << " + stab " << tot[1] << " + sN " << tot[2]
+              << ") / (mass " << tot[3] << " + massExt " << tot[4] << " + massSmall " << tot[5] << ")" << std::endl;
+    std::vector<std::pair<T, size_t>> order;
+    for (size_t e = 0; e < per.size(); e++)
+        order.push_back({per[e][0] + per[e][1] + per[e][2], e});
+    std::sort(order.begin(), order.end(), [](auto& a, auto& b) { return a.first > b.first; });
+    for (size_t i = 0; i < std::min(top, order.size()); i++) {
+        size_t e = order[i].second;
+        const auto& E = sys.elems[e];
+        T cellm = 0;
+        for (auto m : E.members)
+            cellm += measure(msh, msh[m]);
+        auto qps = element_quadrature(msh, E, 4);
+        T x0 = 1e30, x1 = -1e30, y0 = 1e30, y1 = -1e30;
+        for (auto& qp : qps) {
+            x0 = std::min(x0, qp.point()[0]); x1 = std::max(x1, qp.point()[0]);
+            y0 = std::min(y0, qp.point()[1]); y1 = std::max(y1, qp.point()[1]);
+        }
+        auto bar = barycenter(msh, msh[E.members[0]]);
+        std::cout << "         energy: element " << e << " share " << order[i].first / en << " (";
+        for (int t = 0; t < 6; t++)
+            if (per[e][t] != T(0))
+                std::cout << " " << names[t] << " " << per[e][t] / (t < 3 ? en : ms);
+        std::cout << " ) fraction " << E.measure / cellm << (E.ill_cut ? " ill-cut" : "") << " deps "
+                  << E.dependents.size() << " mdeps " << E.mass_dependents.size() << " partner " << E.partner
+                  << " bbox " << (x1 - x0) / E.h << " x " << (y1 - y0) / E.h << " cell (" << bar[0] << ", " << bar[1]
+                  << ")";
+        if (E.partner >= 0) {
+            auto pb = barycenter(msh, msh[sys.elems[E.partner].members[0]]);
+            std::cout << " partner at (" << (pb[0] - bar[0]) / E.h << ", " << (pb[1] - bar[1]) / E.h << ") h";
+        }
+        std::cout << std::endl;
+    }
 }
 
 /* Description of the elements (2D, for the figures): "cell id x y x y ..."
@@ -101,11 +191,12 @@ wave_convergence(const simulation_options& geo, const wave_options& wo)
     using matd = Eigen::Matrix<T, DIM, DIM>;
 
     auto level_set_function = pre::make_level_set_function(geo);
-    materials<T> mt;
-    mt.rho_f = wo.mat.rho_f; mt.c_f = wo.mat.c_f; mt.rho_s = wo.mat.rho_s; mt.cp = wo.mat.cp; mt.cs = wo.mat.cs;
+    materials<T> mt = wo.mat;
     manufactured_solution<T, DIM> sol(mt);
+    sol.problem = (wo.problem == "free") ? 1 : (wo.problem == "solid2") ? 2 : 0;
     sol.polynomial = wo.time_poly;
     sol.zero_start = wo.time_zero;
+    sol.cos_zero = wo.cos_zero;
     if (wo.sin_zero) {
         /* a(t) = sin(omega t), b(t) = sin(omega t): zero initial potential
          * and displacement, only the initial velocities are nonzero */
@@ -119,7 +210,8 @@ wave_convergence(const simulation_options& geo, const wave_options& wo)
               << wo.scheme << std::endl;
 
     std::ofstream ofs("wave_errors.txt");
-    ofs << "# k level h dt steps fluid_primal fluid_dual solid_primal solid_dual" << std::endl;
+    ofs << "# k level h dt steps fluid_primal fluid_dual solid_primal solid_dual (problem " << wo.problem
+        << (wo.problem == "solid2" ? ": second solid in the fluid columns)" : ")") << std::endl;
 
     size_t k_min = std::min(geo.k_min, geo.degree);
     size_t l_min = std::min(geo.l_min, geo.l_divs);
@@ -136,15 +228,17 @@ wave_convergence(const simulation_options& geo, const wave_options& wo)
             auto msh = pre::msh_generation(level_set_function, l, geo, geometry_options(geo, k), wo.method == 1);
             disk::cut_agglomeration agglo;
             if (wo.method == 0)
-                agglo = disk::make_cell_agglomeration(msh, false, geo.pairing != 0);
+                agglo = disk::make_cell_agglomeration(msh, false, geo.pairing != 0, geo.pairing == 2);
             auto macros = make_macro_cells(msh, agglo);
             disk::cut_basis_options<T, DIM> bopt;
             bopt.kind = disk::cut_basis_kind::orthonormal;
             bopt.cache = std::make_shared<disk::cut_basis_cache<T, DIM>>();
             bopt.cache->degree = deg.kc;
             bopt.cache->face_degree = deg.kf;
-            auto elems = (wo.method == 1) ? make_wave_elements_extension(msh, wo.solid_negative, deg.kc, bopt.cache.get())
+            auto elems = (wo.method == 1) ? make_wave_elements_extension(msh, wo.solid_negative, deg.kc, bopt.cache.get(), wo.cluster_h, wo.pair_ring)
                                           : make_wave_elements(msh, macros, wo.solid_negative, deg.kc, bopt.cache.get());
+            set_problem_media(elems, wo.problem);
+            add_mass_partners(msh, elems, wo.theta_mass, wo.method == 1 && wo.thin_cluster, wo.fat_own);
             size_t n_ill = 0;
             for (auto& E : elems)
                 n_ill += E.ill_cut ? 1 : 0;
@@ -164,7 +258,19 @@ wave_convergence(const simulation_options& geo, const wave_options& wo)
             if ((wo.dump || std::getenv("UWAVE_DUMP")) && DIM == 2)
                 dump_elements(msh, elems, "elements_l" + std::to_string(l) + ".txt");
             wave_system<cut_mesh_type> sys(msh, std::move(elems), wo, deg, bopt);
-            sys.assemble();
+            if (wo.cfl_adapt && wo.formulation == 2) {
+                /* spectral adaptation of the weights (wave_system::adapt_cfl):
+                 * assembly keeping the local terms, adaptation, assembly with
+                 * the adapted weights, verification of the certificate */
+                auto [ra, rv] = sys.assemble_adapted();
+                std::ofstream af("adapt.txt", std::ios::app);
+                af << std::setprecision(10) << k << " " << l << " " << geo.radius << " " << ra.lambda_D << " " << ra.patches
+                   << " " << ra.max_size << " " << ra.adapted_mass << " " << ra.adapted_stab << " " << ra.infeasible << " "
+                   << ra.s_max_used << " " << ra.t_min_used << " " << rv.worst << " " << rv.infeasible << " "
+                   << ra.too_large << " " << ra.merged << std::endl;
+            }
+            else
+                sys.assemble();
             /* separable loads: F(t) = sum_i c_i(t) F_i */
             std::array<dvec<T>, 6> Fi;
             for (int i = 0; i < 6; i++) {
@@ -193,13 +299,49 @@ wave_convergence(const simulation_options& geo, const wave_options& wo)
                 T cfl_a = 0, cfl_b = 0, rho = 0, lam = 0;
                 if (wo.formulation == 1) {
                     first_order_operator<cut_mesh_type> op(sys);
-                    rho = spectral_radius<T>([&](const dvec<T>& x) -> dvec<T> { return op.apply(x); }, sys.NT, 1000);
+                    dvec<T> mode;
+                    rho = spectral_radius<T>([&](const dvec<T>& x) -> dvec<T> { return op.apply(x); }, sys.NT, 1000,
+                                             &mode);
                     cfl_a = 2.8 / rho * mt.c_max() / h;
+                    if (std::getenv("UWAVE_MODE"))
+                        print_mode_localization(sys, msh, mode);
                 }
                 else {
+                    if (wo.cfl_cert) {
+                        /* certified bound by groups (cfl_study 2: the certificate only) */
+                        auto ct = sys.certificate();
+                        T lc = std::max(ct.lambda_D, ct.lambda_cut);
+                        T cd = 2.0 / std::sqrt(ct.lambda_D) * mt.c_max() / h, cc = 2.0 / std::sqrt(lc) * mt.c_max() / h;
+                        std::cout << "      CFL certificate: lambda_D " << ct.lambda_D << ", " << ct.groups
+                                  << " groups of cut elements, max " << ct.lambda_cut / ct.lambda_D
+                                  << " lambda_D: certified cfl " << cc << " (" << cc / cd << " cfl_D)" << std::endl;
+                        for (auto& w : ct.worst) {
+                            std::cout << "         group " << w.first / ct.lambda_D << " lambda_D:";
+                            for (auto e : w.second) {
+                                const auto& E = sys.elems[e];
+                                T cm = 0;
+                                for (auto c : E.members)
+                                    cm += measure(msh, msh[c]);
+                                std::cout << " " << e << (E.ill_cut ? "d" : "") << "(" << E.measure / cm << ")";
+                            }
+                            std::cout << std::endl;
+                        }
+                        std::ofstream cf("cert.txt", std::ios::app);
+                        cf << std::setprecision(10) << k << " " << l << " " << geo.radius << " " << geo.threshold << " "
+                           << sys.eta_M() << " " << sys.eta_N() << " " << fmin << " " << h << " " << ct.lambda_D << " "
+                           << ct.lambda_cut << " " << ct.groups << " " << cd << " " << cc << std::endl;
+                        if (wo.cfl_study == 2)
+                            continue;
+                    }
                     second_order_operator<cut_mesh_type> op(sys, wo.faces == "splitting");
+                    dvec<T> mode;
                     lam = spectral_radius<T>([&](const dvec<T>& x) -> dvec<T> { return op.minv(op.stiffness(x)); },
-                                             sys.NT, 1000);
+                                             sys.NT, 1000, &mode);
+                    if (std::getenv("UWAVE_MODE")) {
+                        print_mode_localization(sys, msh, mode);
+                        if constexpr (DIM == 2)
+                            print_rayleigh_split(sys, msh, mode, dvec<T>(op.faces(mode)));
+                    }
                     size_t NT = sys.NT;
                     rho = spectral_radius<T>([&](const dvec<T>& Y) -> dvec<T> {
                         dvec<T> R(2*NT);
@@ -215,7 +357,7 @@ wave_convergence(const simulation_options& geo, const wave_options& wo)
                           << cfl_a << " " << cfl_b << std::endl;
                 std::ofstream cf("cfl.txt", std::ios::app);
                 cf << std::setprecision(10) << wo.formulation << " " << wo.method << " " << k << " " << l << " "
-                   << geo.radius << " " << geo.threshold << " " << wo.eta_M << " " << sys.eta_N() << " " << fmin
+                   << geo.radius << " " << geo.threshold << " " << sys.eta_M() << " " << sys.eta_N() << " " << fmin
                    << " " << h << " " << rho << " " << lam << " " << cfl_a << " " << cfl_b << std::endl;
                 continue;
             }
@@ -232,7 +374,7 @@ wave_convergence(const simulation_options& geo, const wave_options& wo)
             auto v_at   = [&](T t) { return [&, t](const point_type& x) -> vec { return sol.v(x, t); }; };
             auto u_at   = [&](T t) { return [&, t](const point_type& x) -> vec { return sol.u(x, t); }; };
             auto q_at   = [&](T t) { return [&, t](const point_type& x) -> vec { return sol.q(x, t); }; };
-            auto s_at   = [&](T t) { return [&, t](const point_type& x) -> matd { return sol.sigma(x, t); }; };
+            auto s_at   = [&](T t) { return [&, t](const point_type& x, int m) -> matd { return sol.sigma(x, t, m); }; };
             auto zero_v = [](const point_type&) -> vec { return vec::Zero(); };
             auto zero_m = [](const point_type&) -> matd { return matd::Zero(); };
 
@@ -335,8 +477,11 @@ wave_convergence(const simulation_options& geo, const wave_options& wo)
                       << " face unknowns, dt = " << dt << " (" << N << " steps), assembly " << t_asm
                       << " s, time loop " << t_run << " s" << extra << std::endl;
             std::cout << std::scientific << std::setprecision(3)
-                      << "      fluid " << (wo.formulation == 1 ? "p " : "phi ") << cur[1]
-                      << (wo.formulation == 1 ? "  q " : "  phi_t ") << cur[2]
+                      << (wo.problem == "solid2" ? "      solid2 " : "      fluid ")
+                      << (wo.problem == "solid2" ? (wo.formulation == 1 ? "v " : "u ") : (wo.formulation == 1 ? "p " : "phi "))
+                      << cur[1]
+                      << (wo.problem == "solid2" ? (wo.formulation == 1 ? "  sigma " : "  u_t ")
+                                                 : (wo.formulation == 1 ? "  q " : "  phi_t ")) << cur[2]
                       << "   solid " << (wo.formulation == 1 ? "v " : "u ") << cur[3]
                       << (wo.formulation == 1 ? "  sigma " : "  u_t ") << cur[4] << std::defaultfloat << std::endl;
             if (prev[0] > 0) {

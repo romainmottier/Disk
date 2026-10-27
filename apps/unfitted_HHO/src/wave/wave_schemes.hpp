@@ -20,6 +20,7 @@
 #pragma once
 
 #include <array>
+#include <map>
 #include <functional>
 #include <vector>
 
@@ -127,12 +128,22 @@ class second_order_operator {
     dvec<T> r_, z_, p_, q_;   // work vectors of the conjugate gradient
 
     /* conjugate gradient for KFF x = b preconditioned by P (KFF applied by
-     * blocks in matrix-free mode), no allocation; stops when |P r| <= tol |x| */
+     * blocks in matrix-free mode), no allocation, warm started from x; stops
+     * when |P r| <= tol |x| (fp_test x), or when |P r| <= tol |P r_0|
+     * (fp_test r0: relative to the initial residual, i.e. to the increment
+     * from the previous solve, so that the errors of the successive solves do
+     * not accumulate over the time steps) */
     size_t pcg_faces(const sparse_rm<T>& P, const dvec<T>& b, dvec<T>& x, T tol, size_t max_iter) {
         sys.apply_KFF(x, q_);
         r_ = b - q_;
         z_.noalias() = P * r_;
-        if (z_.norm() <= tol * x.norm())
+        bool rel0 = (sys.opts.fp_test == "r0");
+        T z0 = z_.norm();
+        /* r0: also stops at the round-off level of the solution */
+        auto done = [&]() {
+            return rel0 ? (z_.norm() <= tol * z0 || z_.norm() <= T(1e-17) * x.norm()) : z_.norm() <= tol * x.norm();
+        };
+        if (z0 == T(0) || (!rel0 && done()))
             return 0;
         p_ = z_;
         T rz = r_.dot(z_);
@@ -142,7 +153,7 @@ class second_order_operator {
             x.noalias() += alpha * p_;
             r_.noalias() -= alpha * q_;
             z_.noalias() = P * r_;
-            if (z_.norm() <= tol * x.norm())
+            if (done())
                 return it;
             T rz1 = r_.dot(z_);
             p_ = z_ + (rz1 / rz) * p_;
@@ -168,8 +179,8 @@ public:
         }
         else if (splitting) {
             sparse<T> D = sys.DFF;
-            if (sys.opts.split_dep > 0) {
-                /* faces of the ill-cut subcells: damped block Jacobi */
+            if (sys.split_factor() > 0) {
+                /* faces of the ill-cut subcells and of the capped elements: damped block Jacobi */
                 std::vector<long> piece(sys.NF, -1);
                 for (size_t p = 0; p < sys.piece_off.size(); p++)
                     for (size_t i = 0; i < sys.piece_len[p]; i++)
@@ -182,7 +193,7 @@ public:
                 for (int c = 0; c < sys.KFF.outerSize(); c++)
                     for (typename sparse<T>::InnerIterator it(sys.KFF, c); it; ++it)
                         if (piece[it.row()] == piece[it.col()] && sys.dependent_piece[piece[it.row()]])
-                            tr.emplace_back(it.row(), it.col(), sys.opts.split_dep * it.value());
+                            tr.emplace_back(it.row(), it.col(), sys.split_factor() * it.value());
                 D.setZero();
                 D.setFromTriplets(tr.begin(), tr.end());
             }

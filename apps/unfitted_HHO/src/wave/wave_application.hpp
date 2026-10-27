@@ -1,7 +1,8 @@
 /*
  * Application of the unfitted HHO method for the elasto-acoustic wave
  * equations: a Ricker point source in the fluid, zero initial data (or,
- * with init_gauss, no source and an initial Gaussian pressure), snapshots of
+ * with init_gauss, no source and an initial Gaussian pressure, or, for the
+ * problems without fluid, an initial velocity grad of a Gaussian), snapshots of
  * the pressure and of the solid velocity sampled on a uniform grid
  * (Cartesian meshes; a plane z = const in 3D), time series at sensors, and
  * history of the discrete energy.
@@ -208,7 +209,7 @@ wave_application(const simulation_options& geo, const wave_options& wo)
 
     auto level_set_function = pre::make_level_set_function(geo);
     materials<T> mt;
-    mt.rho_f = wo.mat.rho_f; mt.c_f = wo.mat.c_f; mt.rho_s = wo.mat.rho_s; mt.cp = wo.mat.cp; mt.cs = wo.mat.cs;
+    mt = wo.mat;
     size_t k = geo.degree, l = geo.l_divs;
 
     stopwatch sw;
@@ -226,13 +227,18 @@ wave_application(const simulation_options& geo, const wave_options& wo)
     bopt.cache = std::make_shared<disk::cut_basis_cache<T, DIM>>();
     bopt.cache->degree = deg.kc;
     bopt.cache->face_degree = deg.kf;
-    auto elems = (wo.method == 1) ? make_wave_elements_extension(msh, wo.solid_negative, deg.kc, bopt.cache.get())
+    auto elems = (wo.method == 1) ? make_wave_elements_extension(msh, wo.solid_negative, deg.kc, bopt.cache.get(), wo.cluster_h)
                                   : make_wave_elements(msh, macros, wo.solid_negative, deg.kc, bopt.cache.get());
+    set_problem_media(elems, wo.problem);
+    add_mass_partners(msh, elems, wo.theta_mass, wo.method == 1 && wo.thin_cluster, wo.fat_own);
     T h = std::numeric_limits<T>::max();   // smallest diameter (time step)
     for (auto& cl : msh)
         h = std::min(h, diameter(msh, cl));
     wave_system<cut_mesh_type> sys(msh, std::move(elems), wo, deg, bopt);
-    sys.assemble();
+    if (wo.cfl_adapt && wo.formulation == 2)
+        sys.assemble_adapted();   // weights adapted patch by patch (time step of the uncut cells)
+    else
+        sys.assemble();
 
     /* source: Ricker wavelet times a Gaussian centered at src, in the fluid
      * equation */
@@ -257,15 +263,30 @@ wave_application(const simulation_options& geo, const wave_options& wo)
 
     /* initial Gaussian pressure p = d_t phi, of wavelength lambda = c_f / f0:
      * equivalent to the point source of Gar6more2D of signature
-     * d/dt exp(-pi^2 f0^2 t^2) */
+     * d/dt exp(-pi^2 f0^2 t^2). Problems without fluid (free, solid2):
+     * initial velocity grad psi, psi the same Gaussian with lambda = c_P / f0
+     * of the medium of the source, zero displacement and stress: the P wave
+     * of the point source of Gar6more2D */
+    bool elastic = (wo.problem != "coupled");
     T lam = mt.c_f / wo.f0;
+    if (elastic) {
+        bool neg = (*msh.level_set_function)(src) < 0;
+        bool first = (neg == wo.solid_negative);
+        lam = (first ? mt.cp : mt.cp2) / wo.f0;
+    }
     auto p0 = [&](const point_type& x) -> T {
-        if (!wo.init_gauss)
+        if (!wo.init_gauss || elastic)
             return 0;
         return std::exp(-M_PI*M_PI * (x - src).to_vector().squaredNorm() / (lam*lam));
     };
     using vec = Eigen::Matrix<T, DIM, 1>;
     using matd = Eigen::Matrix<T, DIM, DIM>;
+    auto v0f = [&](const point_type& x) -> vec {
+        if (!wo.init_gauss || !elastic)
+            return vec::Zero();
+        vec d = (x - src).to_vector();
+        return (-2.0*M_PI*M_PI/(lam*lam) * std::exp(-M_PI*M_PI * d.squaredNorm() / (lam*lam))) * d;
+    };
     auto zero_v = [](const point_type&) -> vec { return vec::Zero(); };
     auto zero_m = [](const point_type&) -> matd { return matd::Zero(); };
     auto sens = locate_sensors(sys, wo.sensors);
@@ -302,7 +323,7 @@ wave_application(const simulation_options& geo, const wave_options& wo)
     if (wo.formulation == 1) {
         first_order_operator<cut_mesh_type> op(sys);
         auto f = [&](T t, const dvec<T>& y) -> dvec<T> { return op.apply(y) + op.minv(load(t)); };
-        dvec<T> y = sys.project(p0, zero_v, zero_v, zero_m);
+        dvec<T> y = sys.project(p0, v0f, zero_v, zero_m);
         erk_tableau<T> tab(4);
         erk_workspace<T> ws;
         write_sensors(sfs, sens, y, DIM, T(0));
@@ -324,7 +345,7 @@ wave_application(const simulation_options& geo, const wave_options& wo)
         /* x0 = 0, x1 = dt v0 + dt^2/2 M^-1 (F(0) - C v0) (Taylor), v0 the
          * projection of the initial velocity (d_t phi = p0 in the fluid) */
         dvec<T> x0 = dvec<T>::Zero(sys.NT), x1 = x0, x2;
-        dvec<T> v0 = sys.project(p0, zero_v, zero_v, zero_m);
+        dvec<T> v0 = sys.project(p0, v0f, zero_v, zero_m);
         if (wo.init_gauss) {
             x1 = dt * v0 + (0.5*dt*dt) * op.minv(load(0) - sys.C * v0);
             write_sensors(sfs, sens, v0, DIM, T(0));

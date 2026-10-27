@@ -4,7 +4,8 @@ from the results of run_wave_paper.py (style of the LTS-HHO and BVC
 preprints: Computer Modern, observed orders on the segments, dashed gray
 reference slopes, red / blue / black).
 
-usage: wave_figures.py RESULTS_DIR FIGURES_DIR [--only mesh,conv2d,conv3d,ricker,cfl,cut,contrast,energy,fe,app]
+usage: wave_figures.py RESULTS_DIR FIGURES_DIR [--only mesh,conv2d,total,conv3d,ricker,cfl,cflfinal,cflval,cut,
+                                                   contrast,geom,energy,fe,app] [--cfl-final DIR]
 """
 import argparse
 import glob
@@ -50,7 +51,7 @@ def paper_style():
 
 def tag(ax, text, loc='upper left'):
     x, ha = (0.04, 'left') if 'left' in loc else (0.96, 'right')
-    y, va = (0.95, 'top') if 'upper' in loc else (0.05, 'bottom')
+    y, va = (0.95, 'top') if 'upper' in loc else ((0.5, 'center') if loc.startswith('center') else (0.05, 'bottom'))
     ax.text(x, y, text, transform=ax.transAxes, ha=ha, va=va, fontsize=7.5, zorder=6,
             bbox=dict(boxstyle='round,pad=0.35', facecolor='white', edgecolor='#999999', linewidth=0.8))
 
@@ -199,11 +200,11 @@ def fig_total(res, out):
         return
     fig, axes = plt.subplots(1, 2, figsize=(7.0, 3.3))
     for m, ls, _, op in METHODS:
-        rows = read_errors(os.path.join(base, f'f2_{m}_k3_leapfrog', 'wave_errors.txt'))
+        rows = read_errors(os.path.join(base, f'f2_{m}_k2_leapfrog', 'wave_errors.txt'))
         if len(rows) >= 2:
             h = [r['h'] for r in rows]
             e = [math.hypot(r['e'][0], r['e'][2]) for r in rows]
-            curve(axes[0], h, e, KSTY[3][0], KSTY[3][1], ls, op, 'above' if m == 'agglo' else None)
+            curve(axes[0], h, e, KSTY[2][0], KSTY[2][1], ls, op, 'above' if m == 'agglo' else None)
             if m == 'agglo':
                 ref_slope(axes[0], h[-3:], e[-3:], 2, factor=0.3)
         for k, sch in ((1, 2), (2, 3), (3, 4)):
@@ -214,7 +215,7 @@ def fig_total(res, out):
                 curve(axes[1], h, e, KSTY[k][0], KSTY[k][1], ls, op, 'above' if m == 'agglo' else None)
                 if m == 'agglo':
                     ref_slope(axes[1], h[-3:], e[-3:], k + 1, factor=0.2)
-    tag(axes[0], 'second order, leapfrog, $k=3$')
+    tag(axes[0], 'second order, leapfrog, $k=2$')
     tag(axes[1], 'first order, ERK$(k+1)$')
     for ax in axes:
         ax.set_xlabel('$h$')
@@ -374,9 +375,17 @@ def read_cfl(path):
     return rows
 
 
+def refined(d):
+    """configuration with cells cut twice, locally refined (smaller cells): excluded from the CFL studies"""
+    p = os.path.join(d, 'out.txt')
+    return os.path.exists(p) and 'does not cut once' in open(p, errors='replace').read()
+
+
 def cfl_sweep(base, prefix, key='a'):
     out = {}
     for d in sorted(glob.glob(os.path.join(base, prefix + '_R??'))):
+        if refined(d):
+            continue
         for r in read_cfl(os.path.join(d, 'cfl.txt')):
             out.setdefault(r['k'], []).append((r['R'], r[key], r['fmin']))
     for k in out:
@@ -449,13 +458,155 @@ def fig_cfl(res, out):
     plt.close(fig)
 
 
+# ------------------------------------------- CFL of the final setting
+
+def cfl_worst(base, prefix, key='a'):
+    """worst case over the radii of the stable time step, by degree"""
+    sw = cfl_sweep(base, prefix, key)
+    return {k: min(x[1] for x in v) for k, v in sw.items()}
+
+
+def fig_cfl_final(res, out):
+    """results of runs/final_cfl: sweep of the cuts (final and previous setting), ablations,
+    weight of the mass stabilization of the extension, density contrast"""
+    base = res
+    ref = {}
+    for tg in ('f1', 'f2'):
+        for r in read_cfl(os.path.join(base, f'{tg}_uncut', 'cfl.txt')):
+            ref[(tg, r['k'])] = r['a']
+    if not ref:
+        # partial results: references of the debugging runs
+        dbg = os.path.expanduser('~/Github/Diskpp/wave_work/runs/cfldebug')
+        for tg, d in (('f1', 'f1_uncut'), ('f2', 'f2s_uncut')):
+            for r in read_cfl(os.path.join(dbg, d, 'cfl.txt')):
+                ref[(tg, r['k'])] = r['a']
+    titles = (('f2', 'second order, leapfrog'), ('f1', 'first order, ERK$(4)$'))
+    fig, axes = plt.subplots(1, 2, figsize=(7.0, 2.8), sharey=True)
+    for ax, (tg, title) in zip(axes, titles):
+        for setting, alpha, lw in (('prev', 0.35, 0.8), ('final', 1.0, 1.1)):
+            for m, ls, _, op in METHODS:
+                sw = cfl_sweep(base, f'{tg}_{m}_{setting}')
+                for k in sorted(sw):
+                    R = np.array([x[0] for x in sw[k]])
+                    c = np.array([x[1] for x in sw[k]]) / ref[(tg, k)]
+                    col, mk = KSTY[k]
+                    ax.plot(R, c, color=col, ls=ls, marker=mk, ms=2.4, lw=lw, alpha=alpha,
+                            mfc='white' if op else col, mec=col)
+        tag(ax, title, loc='lower left')
+        ax.set_xlabel('radius $R$')
+        ax.set_ylim(0.0, 1.12)
+    axes[0].set_ylabel(r'$\Delta t_{\rm crit}/\Delta t_{\rm crit}^{\rm uncut}$')
+    fig.tight_layout()
+    fig_legend(fig, (1, 2, 3, 4))
+    fig.savefig(os.path.join(out, 'cfl_sweep.pdf'))
+    plt.close(fig)
+
+    # ablations (worst case over the cuts versus k), weight eta_M of the extension, density contrast
+    fig, axs = plt.subplots(2, 2, figsize=(7.0, 5.4))
+    axes = axs.ravel()
+    variants = {'f2': (('final', 'final setting', '-'), ('notm', r'without~\eqref{eq:mthin}', '--'),
+                       ('nogc', r'without the cap~\eqref{eq:gamma_cut}', ':'), ('g3', r'$3\gamma_T^\star$', (0, (5, 1, 1, 1))),
+                       ('prev', 'previous setting', '-.')),
+                'f1': (('final', 'final setting', '-'), ('notm', r'without~\eqref{eq:mthin}', '--'),
+                       ('prev', 'previous setting', '-.'))}
+    labels = {'final': 'final setting', 'notm': 'no mass stab. of thin subcells', 'nogc': 'no cap of $\\gamma_T$',
+              'g3': r'$\gamma_T = 3\gamma_T^\star$', 'prev': 'previous setting'}
+    for ax, (tg, title) in zip(axes[:2], titles):
+        for v, _, ls in variants[tg]:
+            for m, _, _, op in METHODS:
+                w = cfl_worst(base, f'{tg}_{m}_{v}')
+                ks = sorted(w)
+                if not ks:
+                    continue
+                ax.plot(ks, [w[k] / ref[(tg, k)] for k in ks], color=GRAY if v != 'final' else BLACK, ls=ls,
+                        marker='o' if m == 'agglo' else 's', mfc='white' if op else (GRAY if v != 'final' else BLACK),
+                        mec=GRAY if v != 'final' else BLACK, ms=3.5)
+        ax.set_xlabel('$k$')
+        ax.set_xticks((1, 2, 3, 4))
+        ax.set_ylim(0, 1.1)
+        tag(ax, title, loc='lower left')
+    axes[0].set_ylabel('worst case over the cuts')
+    hs = [Line2D([], [], color=BLACK if v == 'final' else GRAY, ls=ls, label=labels[v])
+          for v, _, ls in variants['f2']]
+    hs += [Line2D([], [], color=GRAY, ls='', marker='o', label='agglomeration'),
+           Line2D([], [], color=GRAY, ls='', marker='s', mfc='white', label='extension')]
+    axes[0].legend(handles=hs, loc='lower right', fontsize=5.6)
+    axes[1].set_ylabel('worst case over the cuts')
+    ax = axes[2]
+    for tg, ls in (('f2', '--'), ('f1', '-')):
+        for var, mfc in (('cl', None), ('own', 'white')):
+            pts = {}
+            for em in (1, 10, 100, 1000):
+                w = cfl_worst(base, f'em_{tg}_{var}{em}')
+                for k, val in w.items():
+                    pts.setdefault(k, []).append((em, val / ref[(tg, k)]))
+            for k in sorted(pts):
+                col, mk = KSTY[k]
+                ax.semilogx([p[0] for p in pts[k]], [p[1] for p in pts[k]], color=col, ls=ls, marker=mk, ms=3,
+                            mfc=mfc if mfc else col, mec=col, alpha=1.0 if var == 'cl' else 0.5)
+    ax.set_xlabel(r'$\eta_M$')
+    ax.set_ylabel('worst case over the cuts')
+    ax.set_ylim(0, 1.1)
+    tag(ax, 'extension: clusters (filled),\non $T^i$ (open); second\norder dashed, first solid', loc='center left')
+    cfl_contrast_panel(axes[3], base)
+    fig.tight_layout()
+    fig_legend(fig, (1, 2, 3, 4), methods=False)
+    fig.savefig(os.path.join(out, 'cfl_parameters.pdf'))
+    plt.close(fig)
+
+    # density contrast: worst case over six radii
+    fig, ax = plt.subplots(1, 1, figsize=(3.5, 2.8))
+    cfl_contrast_panel(ax, base)
+    fig.tight_layout()
+    fig.savefig(os.path.join(out, 'cfl_contrast.pdf'))
+    plt.close(fig)
+
+
+def cfl_contrast_panel(ax, base):
+    """worst case over six radii and both stabilizations of the stable time step versus the density
+    contrast (runs/final_cfl2), relative to the uncut mesh with rho_s = rho_f"""
+    ref = {}
+    for tg in ('f1', 'f2'):
+        for r in read_cfl(os.path.join(base, f'{tg}_uncut', 'cfl.txt')):
+            ref[(tg, r['k'])] = r['a']
+    if not ref:
+        dbg = os.path.expanduser('~/Github/Diskpp/wave_work/runs/cfldebug')
+        for tg, d in (('f1', 'f1_uncut'), ('f2', 'f2s_uncut')):
+            for r in read_cfl(os.path.join(dbg, d, 'cfl.txt')):
+                ref[(tg, r['k'])] = r['a']
+    ratios = (0.01, 0.1, 1, 10, 100, 1000)
+    for prefix, tg, ls, op in (('rho_f2', 'f2', '--', True), ('rho_f1up', 'f1', '-', False),
+                               ('rho_f1c', 'f1', ':', False)):
+        for k in (1, 2, 3, 4):
+            xs, ys = [], []
+            for r in ratios:
+                vals = []
+                for m in ('agglo', 'ext'):
+                    for d in glob.glob(os.path.join(base, f'{prefix}_{m}_r{r:g}_R??')):
+                        vals += [c['a'] for c in read_cfl(os.path.join(d, 'cfl.txt')) if c['k'] == k]
+                if vals:
+                    xs.append(r)
+                    ys.append(min(vals) / ref[(tg, k)])
+            if xs:
+                col, mk = KSTY[k]
+                ax.semilogx(xs, ys, color=col, ls=ls, marker=mk, mfc='white' if op else col, mec=col, ms=3)
+    ax.set_xlabel(r'$\rho^{\rm S}/\rho^{\rm F}$')
+    ax.set_ylabel('worst case over the cuts')
+    ax.set_ylim(0, 1.1)
+    hs = [Line2D([], [], color=GRAY, ls='--', label='second order, leapfrog'),
+          Line2D([], [], color=GRAY, ls='-', label='first order, upwind coupling'),
+          Line2D([], [], color=GRAY, ls=':', label='first order, centered coupling')]
+    hs += [Line2D([], [], color=KSTY[k][0], marker=KSTY[k][1], ls='', label=f'$k={k}$') for k in (1, 2, 3, 4)]
+    ax.legend(handles=hs, loc='lower right', fontsize=5.6, ncol=2)
+
+
 # -------------------------------------------------------- cut, contrast
 
 def fig_cut(res, out):
     base = os.path.join(res, 'cut')
     if not os.path.isdir(base):
         return
-    fig, axes = plt.subplots(1, 2, figsize=(7.0, 3.0), sharey=False)
+    fig, axes = plt.subplots(1, 3, figsize=(7.2, 2.8), sharey=False)
     for ax, f, (i_f, i_s), title in ((axes[0], 2, (0, 2), 'second order'), (axes[1], 1, (0, 2), 'first order')):
         for m, ls, _, op in METHODS:
             for k in (2, 3):
@@ -478,6 +629,24 @@ def fig_cut(res, out):
         ax.set_xlabel('radius $R$')
         tag(ax, title + (': $p$ (dark), $\\mathbf{v}$ (light)' if f == 1 else
                          ': $u$ (dark), $\\mathbf{u}$ (light)'), loc='upper left')
+    # extension, second order: solid errors with eta_N = 20 (k+1)^2 and with the value 20 of [BEM_2025]
+    ax = axes[2]
+    for k in (2, 3):
+        col, mk = KSTY[k]
+        for pre, ls, op in ((f'f2_ext_k{k}', '--', True), (f'f2_ext_k{k}_etaN20', ':', False)):
+            pts = []
+            for d in glob.glob(os.path.join(base, pre + '_R??')):
+                rows = read_errors(os.path.join(d, 'wave_errors.txt'))
+                R = float(re.search(r'-R ([0-9.]+)', open(os.path.join(d, 'args.txt')).read()).group(1))
+                if rows:
+                    pts.append((R, rows[0]['e'][2]))
+            pts.sort()
+            if pts:
+                ax.semilogy([p[0] for p in pts], [p[1] for p in pts], color=col, ls=ls, marker=mk, ms=2.6,
+                            mfc='white' if op else col, mec=col, alpha=0.6 if op else 1.0)
+    ax.set_xlabel('radius $R$')
+    tag(ax, 'extension, second order, $\\mathbf{u}$:\n$\\eta_{\\mathcal{N}} = 20(k+1)^2$ (open),\n$\\eta_{\\mathcal{N}} = 20$ [BEM] (filled)',
+        loc='upper left')
     axes[0].set_ylabel('$L^2$ error at $T_{\\rm f}$')
     legend_k(axes[1], (2, 3), loc='lower right')
     for ax in axes:
@@ -488,12 +657,12 @@ def fig_cut(res, out):
     plt.close(fig)
 
 
-def fig_contrast(res, out):
+def fig_contrast(res, out, cfl_final):
     base = os.path.join(res, 'contrast')
     if not os.path.isdir(base):
         return
     ratios = (0.01, 0.1, 1, 10, 100, 1000)
-    fig, axes = plt.subplots(1, 3, figsize=(7.2, 2.8))
+    fig, axes = plt.subplots(1, 2, figsize=(7.0, 2.9))
     for ax, f, title in ((axes[0], 2, 'second order'), (axes[1], 1, 'first order')):
         for m, ls, _, op in METHODS:
             for k in (1, 2, 3):
@@ -512,28 +681,7 @@ def fig_contrast(res, out):
         ax.set_xlabel(r'$\rho^{\rm S}/\rho^{\rm F}$')
         tag(ax, title, loc='upper left')
     axes[0].set_ylabel('$L^2$ error at $T_{\\rm f}$ ($N=80$)')
-    ax = axes[2]
-    ref = {}
-    for tg in ('f1', 'f2s'):
-        for r in read_cfl(os.path.join(res, 'cfl', f'{tg}_uncut_solid', 'cfl.txt')):
-            ref[(tg, r['k'])] = r['a']
-    for f, ls, tg in ((2, '--', 'f2s'), (1, '-', 'f1')):
-        for k in (1, 2, 3, 4):
-            xs, ys = [], []
-            for r in ratios:
-                vals = []
-                for d in glob.glob(os.path.join(base, f'cfl_f{f}_agglo_r{r:g}_R??')):
-                    vals += [c['a'] for c in read_cfl(os.path.join(d, 'cfl.txt')) if c['k'] == k]
-                if vals:
-                    xs.append(r)
-                    ys.append(min(vals) / ref[(tg, k)])
-            if xs:
-                col, mk = KSTY[k]
-                ax.semilogx(xs, ys, color=col, ls=ls, marker=mk, mfc=col if f == 1 else 'white', mec=col)
-    ax.set_xlabel(r'$\rho^{\rm S}/\rho^{\rm F}$')
-    ax.set_ylabel('worst case over the cuts')
-    tag(ax, 'stable time step', loc='lower left')
-    legend_k(axes[1], (1, 2, 3), loc='lower right')
+    legend_k(axes[1], (1, 2, 3, 4), loc='lower right')
     fig.tight_layout()
     fig.savefig(os.path.join(out, 'contrast.pdf'))
     plt.close(fig)
@@ -586,7 +734,7 @@ def fig_fe(res, out):
     ax.legend(fontsize=5.5, loc='upper left')
     ax = axes[1]
     base = os.path.join(res, 'eff')
-    for v, col, lab in (('f2fe', RED, r'second order, $\gamma_T=3\gamma_T^\star$, PCG'),
+    for v, col, lab in (('f2fe', RED, r'second order, $\gamma_T=\gamma_T^\star$, CG'),
                         ('f2direct', BLUE, r'second order, $\gamma_T=1$, factorization'), ('f1', BLACK, 'first order')):
         for m, ls, _, op in METHODS[:1]:
             for k in (1, 2, 3):
@@ -598,7 +746,7 @@ def fig_fe(res, out):
                 t = [info[(k, r['l'])]['loop'] for r in rows if (k, r['l']) in info]
                 e = [math.hypot(r['e'][0], r['e'][2]) for r in rows if (k, r['l']) in info]
                 ax.loglog(t, e, color=col, ls=ls, marker=KSTY[k][1], mfc='white' if op else col, mec=col)
-    hs = [Line2D([], [], color=c, label=l) for c, l in ((RED, r'second order, $\gamma_T=3\gamma_T^\star$, PCG'),
+    hs = [Line2D([], [], color=c, label=l) for c, l in ((RED, r'second order, $\gamma_T=\gamma_T^\star$, CG'),
                                                           (BLUE, r'second order, $\gamma_T=1$, factorization'),
                                                           (BLACK, 'first order'))]
     hs += [Line2D([], [], color=GRAY, marker=KSTY[k][1], ls='none', label=f'$k={k}$') for k in (1, 2, 3)]
@@ -771,6 +919,63 @@ def snapshots_figure(snaps, path, clip=0.35, ncol=3, sensors=(), source=None, la
     plt.close(fig)
 
 
+def fig_app3d(res, out, run='f2_ext_k3_3d', clip=0.35, name='snapshots3d'):
+    """3D application: the inclusion with the plane of the snapshots, then the
+    snapshots in the plane z = 0.5"""
+    from mpl_toolkits.mplot3d.art3d import Poly3DCollection
+    files = sorted(glob.glob(os.path.join(res, 'app', run, 'snapshot_*.bin')),
+                   key=lambda s: int(s.split('_')[-1].split('.')[0]))
+    if not files:
+        return
+    snaps = [read_snapshot(f) for f in files]
+    from matplotlib.colors import TwoSlopeNorm
+    pm = max(np.abs(sn[2]).max() for sn in snaps)
+    vm = max(np.sqrt((sn[3]**2).sum(axis=0)).max() for sn in snaps)
+    nsn = len(snaps)
+    ncol = 4
+    nrow = (nsn + 1 + ncol - 1) // ncol
+    fig = plt.figure(figsize=(7.2, 1.95 * nrow + 0.2))
+    ax = fig.add_subplot(nrow, ncol, 1, projection='3d')
+    tris = iso_surface('flower3d', n=40)
+    light = np.array([0.4, -0.5, 0.75])
+    light /= np.linalg.norm(light)
+    nrm = np.cross(tris[:, 1] - tris[:, 0], tris[:, 2] - tris[:, 0])
+    nrm /= np.maximum(np.linalg.norm(nrm, axis=1)[:, None], 1e-30)
+    shade = 0.35 + 0.65 * np.abs(nrm @ light)
+    ax.add_collection3d(Poly3DCollection(tris, facecolors=np.clip(shade[:, None] * np.array([[0.85, 0.55, 0.25]]), 0, 1),
+                                         edgecolors='none'))
+    plane = [[(0, 0, 0.5), (1, 0, 0.5), (1, 1, 0.5), (0, 1, 0.5)]]
+    ax.add_collection3d(Poly3DCollection(plane, facecolors=(0.2, 0.4, 0.8, 0.12), edgecolors=(0.2, 0.4, 0.8, 0.6)))
+    ax.plot([0.5], [0.12], [0.5], marker='*', color='k', ms=6)
+    ax.set_xlim(0, 1)
+    ax.set_ylim(0, 1)
+    ax.set_zlim(0, 1)
+    ax.set_box_aspect((1, 1, 1))
+    ax.view_init(elev=24, azim=-60)
+    ax.set_axis_off()
+    for j, (t, mask, pres, vel) in enumerate(snaps):
+        ax = fig.add_subplot(nrow, ncol, j + 2)
+        ax.grid(False)
+        vmag = np.sqrt((vel**2).sum(axis=0))
+        ext = (0, 1, 0, 1)
+        ip = ax.imshow(np.ma.masked_where(mask != 0, pres), origin='lower', extent=ext, cmap='RdBu_r',
+                       norm=TwoSlopeNorm(0.0, -clip * pm, clip * pm), interpolation='bilinear')
+        iv = ax.imshow(np.ma.masked_where(mask != 1, vmag), origin='lower', extent=ext, cmap='magma',
+                       vmin=0, vmax=clip * vm, interpolation='bilinear')
+        ax.contour(np.linspace(0, 1, mask.shape[1]), np.linspace(0, 1, mask.shape[0]), mask, levels=[0.5],
+                   colors='k', linewidths=0.5)
+        ax.set_title(f'$t = {t:.2f}$', fontsize=7.5)
+        ax.set_xticks([])
+        ax.set_yticks([])
+    fig.subplots_adjust(left=0.01, right=0.88, top=0.93, bottom=0.02, wspace=0.06, hspace=0.2)
+    cp = fig.add_axes([0.9, 0.55, 0.013, 0.36])
+    cv = fig.add_axes([0.9, 0.08, 0.013, 0.36])
+    fig.colorbar(ip, cax=cp).set_label('pressure (fluid)', fontsize=6.5)
+    fig.colorbar(iv, cax=cv).set_label('velocity magnitude (solid)', fontsize=6.5)
+    fig.savefig(os.path.join(out, f'{name}.pdf'), dpi=200)
+    plt.close(fig)
+
+
 def fig_app(res, out, run='f1_agglo_k3', clip=0.35, name='snapshots'):
     files = sorted(glob.glob(os.path.join(res, 'app', run, 'snapshot_*.bin')),
                    key=lambda s: int(s.split('_')[-1].split('.')[0]))
@@ -867,6 +1072,11 @@ def level_set_3d(name, X, Y, Z):
     x = np.stack([X - 0.5, Y - 0.5, Z - 0.5], axis=-1)
     if name == 'sphere':
         return (x**2).sum(axis=-1) - (1 / 3)**2
+    if name == 'flower3d':
+        # star_level_set(c, R = 0.25, a = 0.03, n = 4): r^2 - R^2 + a Re(((x + i y)/r)^4)
+        r = np.sqrt((x**2).sum(axis=-1))
+        z = (x[..., 0] + 1j * x[..., 1]) / np.maximum(r, 1e-30)
+        return r**2 - 0.25**2 + 0.03 * np.real(z**4)
     a, b, c = 0.5, 0.3, 0.7
     Rz = np.array([[math.cos(a), -math.sin(a), 0], [math.sin(a), math.cos(a), 0], [0, 0, 1]])
     Ry = np.array([[math.cos(b), 0, math.sin(b)], [0, 1, 0], [-math.sin(b), 0, math.cos(b)]])
@@ -1080,13 +1290,69 @@ def fig_mesh(res, out, box=(0.08, 0.52, 0.08, 0.52), R=1.0/3.0):
     plt.close(fig)
 
 
+def fig_cfl_meshes(res, out):
+    """worst case over the cuts of the stable time step relative to the uncut
+    mesh on triangles, hexahedra and tetrahedra (group cflval), versus k,
+    both formulations and stabilizations; triangles: extension with the thin
+    subcells measured as single subcells (theta_M = 0.8, open gray)"""
+    base = os.path.join(res, 'cflval')
+
+    def worst(prefix, ref):
+        vals = {}
+        for d in glob.glob(os.path.join(base, prefix + '_R??')):
+            o = os.path.join(d, 'out.txt')
+            if os.path.exists(o) and 'does not cut once' in open(o, errors='replace').read():
+                continue
+            for r in read_cfl(os.path.join(d, 'cfl.txt')):
+                if r['k'] in ref:
+                    vals.setdefault(r['k'], []).append(r['a'] / ref[r['k']])
+        ks = sorted(vals)
+        return ks, [min(vals[k]) for k in ks]
+
+    fig, axes = plt.subplots(1, 3, figsize=(7.2, 2.6), sharey=True)
+    for ax, (mesh, title) in zip(axes, (('tri', 'triangles, $N = 40$'), ('hex', 'hexahedra, $N = 7$'),
+                                        ('tet', 'tetrahedra, $N = 7$'))):
+        for f, col in ((2, BLUE), (1, RED)):
+            ref = {r['k']: r['a'] for r in read_cfl(os.path.join(base, f'{mesh}_f{f}_uncut', 'cfl.txt'))}
+            for m, ls, _, op in METHODS:
+                ks, w = worst(f'{mesh}_f{f}_{m}', ref)
+                if ks:
+                    ax.plot(ks, w, color=col, ls=ls, marker='o', mfc='white' if op else col)
+            if mesh == 'tri' and f == 2:
+                for tg, mk in (('tm08', 's'), ('tc0', '^')):
+                    ks, w = worst(f'{mesh}_f2_ext_{tg}', ref)
+                    if ks:
+                        ax.plot(ks, w, color=GRAY, ls=':', marker=mk, mfc='white')
+            if mesh != 'tri' and f == 2:
+                ks, w = worst(f'{mesh}_f2_ext_th05', ref)
+                if ks:
+                    ax.plot(ks, w, color=GREEN, ls='--', marker='D', mfc='white')
+        ax.axhline(1.0, color=GRAY, lw=0.8, ls=':')
+        ax.set_xlabel('$k$')
+        ax.set_xticks([1, 2, 3, 4] if mesh == 'tri' else [1, 2, 3])
+        tag(ax, title, loc='lower left')
+    hs = [Line2D([], [], color=BLUE, label='second order (leapfrog)'), Line2D([], [], color=RED, label='first order (ERK(4))'),
+          Line2D([], [], color=GRAY, ls='-', marker='o', label='agglomeration'),
+          Line2D([], [], color=GRAY, ls='--', marker='o', mfc='white', label='extension'),
+          Line2D([], [], color=GRAY, ls=':', marker='s', mfc='white', label=r'ext., $\vartheta_M = 0.8$'),
+          Line2D([], [], color=GRAY, ls=':', marker='^', mfc='white', label='ext., partner alone'),
+          Line2D([], [], color=GREEN, ls='--', marker='D', mfc='white', label=r'ext., $\vartheta = 0.5$, second order')]
+    fig.legend(handles=hs, loc='upper center', bbox_to_anchor=(0.5, 0.0), ncol=3, fontsize=6.5)
+    fig.tight_layout()
+    fig.savefig(os.path.join(out, 'cfl_meshes.pdf'))
+    plt.close(fig)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument('results')
     ap.add_argument('figures')
-    ap.add_argument('--only', default='mesh,conv2d,total,conv3d,ricker,cfl,cut,contrast,geom,energy,fe,app')
+    ap.add_argument('--only', default='mesh,conv2d,total,conv3d,ricker,cfl,cflfinal,cflval,cut,contrast,geom,energy,'
+                                      'fe,app')
+    ap.add_argument('--cfl-final', default=None, help='results of the group cfl (default RESULTS_DIR/cfl)')
     ap.add_argument('--gar6more', default=os.path.expanduser('~/Github/Diskpp/wave_work/gar6more/ref_d2.0'))
     a = ap.parse_args()
+    a.cfl_final = a.cfl_final or os.path.join(a.results, 'cfl')
     os.makedirs(a.figures, exist_ok=True)
     paper_style()
     only = a.only.split(',')
@@ -1101,10 +1367,14 @@ def main():
         fig_ricker(a.results, a.figures, a.gar6more)
     if 'cfl' in only:
         fig_cfl(a.results, a.figures)
+    if 'cflfinal' in only:
+        fig_cfl_final(a.cfl_final, a.figures)
+    if 'cflval' in only:
+        fig_cfl_meshes(a.results, a.figures)
     if 'cut' in only:
         fig_cut(a.results, a.figures)
     if 'contrast' in only:
-        fig_contrast(a.results, a.figures)
+        fig_contrast(a.results, a.figures, a.cfl_final)
     if 'geom' in only:
         fig_geom(a.results, a.figures)
     if 'energy' in only:
@@ -1118,6 +1388,7 @@ def main():
     if 'app' in only:
         fig_app(a.results, a.figures, run='f2_agglo_k3', name='snapshots')
         fig_app(a.results, a.figures, run='f1_agglo_k3', name='snapshots_f1')
+        fig_app3d(a.results, a.figures)
 
 
 if __name__ == '__main__':

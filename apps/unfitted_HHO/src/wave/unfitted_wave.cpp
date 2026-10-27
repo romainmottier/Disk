@@ -12,8 +12,21 @@
  * --tf, --cfl, --steps, --scheme erk1..erk4|leapfrog, --faces direct|splitting,
  * --eta-f, --eta-s, --stab-h, --gamma, --gamma-factor, --gamma-local,
  * --eta-N, --eta-M (polynomial extension: weights of s^N and of the mass
- * stabilization), --rho-f, --c-f, --rho-s, --cp, --cs, --energy, --time poly|zero|sin (time
- * dependence of the manufactured solution), --cfl-study 1,
+ * stabilization), --ext-mass cluster|own (L2 products of the reconstruction of
+ * the extension), --theta-mass, --eta-M-thin, --thin-cluster (mass
+ * stabilization of the thin subcells, the clusters of the extension measured
+ * as a whole), --gamma-cut (cap of the weights of the cut subcells, second
+ * order), --coupling upwind|central (first order), --rho-f, --c-f, --rho-s,
+ * --cp, --cs, --problem coupled|free|solid2 (fluid-solid, free surface of
+ * the solid, two solids), --rho-s2, --cp2, --cs2 (second solid), --interface
+ * pseudo|upwind, --pf-weights bem|mu (free and solid2), --energy,
+ * --time poly|zero|sin (time
+ * dependence of the manufactured solution), --cfl-study 1, --cfl-cert 1
+ * (second order: certified bound of the stable time step by groups, assembled
+ * matrices; with --cfl-study 2, the certificate only), --cfl-adapt 1 (second
+ * order: weights of the mass stabilizations and of the stabilization of the
+ * cut elements adapted group by group so that the time step is that of the
+ * uncut cells),
  * --test 1 (application: Ricker source in the fluid, --src x,y[,z], --f0,
  * --t0, --src-width, --snapshots t1,t2,..., --grid n, --energy-every n,
  * --init-gauss 1 (initial Gaussian pressure instead of the source),
@@ -78,6 +91,26 @@ int main(int argc, char** argv)
         {"init",        required_argument, nullptr, 1037},
         {"init-gauss",  required_argument, nullptr, 1038},
         {"sensors",     required_argument, nullptr, 1039},
+        {"coupling",    required_argument, nullptr, 1040},
+        {"eta-M-thin",  required_argument, nullptr, 1042},
+        {"theta-mass",  required_argument, nullptr, 1043},
+        {"gamma-cut",   required_argument, nullptr, 1044},
+        {"ext-mass",    required_argument, nullptr, 1045},
+        {"fp-test",     required_argument, nullptr, 1046},
+        {"cluster-h",   required_argument, nullptr, 1047},
+        {"thin-cluster", required_argument, nullptr, 1048},
+        {"fat-own",     required_argument, nullptr, 1056},
+        {"cfl-cert",    required_argument, nullptr, 1057},
+        {"pair-ring",   required_argument, nullptr, 1058},
+        {"dep-h-own",   required_argument, nullptr, 1059},
+        {"cfl-adapt",   required_argument, nullptr, 1060},
+        {"line-y",      required_argument, nullptr, 1061},
+        {"problem",     required_argument, nullptr, 1050},
+        {"rho-s2",      required_argument, nullptr, 1051},
+        {"cp2",         required_argument, nullptr, 1052},
+        {"cs2",         required_argument, nullptr, 1053},
+        {"interface",   required_argument, nullptr, 1054},
+        {"pf-weights",  required_argument, nullptr, 1055},
         {nullptr, 0, nullptr, 0}
     };
 
@@ -125,12 +158,15 @@ int main(int argc, char** argv)
             case 1020: wo.fp_tol = std::atof(optarg); break;
             case 1021: wo.fp_max = std::atoi(optarg); break;
             case 1022: wo.cfl_study = std::atoi(optarg); break;
-            case 1023:   // zero (default), poly, sin, sin0 (sinusoidal, fields vanishing at t = 0)
-                wo.time_poly = (std::string(optarg) != "sin" && std::string(optarg) != "sin0");
+            case 1023:   // zero (default), poly, sin, sin0 (sinusoidal, fields vanishing at t = 0), cos0 (1 - cos,
+                         // fields and time derivatives vanishing at t = 0)
+                wo.time_poly = (std::string(optarg) != "sin" && std::string(optarg) != "sin0"
+                                && std::string(optarg) != "cos0");
                 wo.time_zero = (std::string(optarg) == "zero");
                 wo.sin_zero = (std::string(optarg) == "sin0");
+                wo.cos_zero = (std::string(optarg) == "cos0");
                 break;
-            case 1024: wo.eta_N = std::atof(optarg); break;
+            case 1024: wo.eta_N = std::atof(optarg); wo.eta_N_set = true; break;
             case 1025: wo.eta_M = std::atof(optarg); break;
             case 1026: wo.test = std::atoi(optarg); break;
             case 1027: {
@@ -152,6 +188,26 @@ int main(int argc, char** argv)
             case 1037: wo.init = optarg; break;
             case 1038: wo.init_gauss = std::atoi(optarg) != 0; break;
             case 1039: wo.sensors = optarg; break;
+            case 1040: wo.coupling = optarg; break;
+            case 1042: wo.eta_M_thin = std::atof(optarg); break;
+            case 1043: wo.theta_mass = std::atof(optarg); break;
+            case 1044: wo.gamma_cut = optarg; break;
+            case 1045: wo.ext_mass = optarg; break;
+            case 1046: wo.fp_test = optarg; break;
+            case 1047: wo.cluster_h = std::atoi(optarg) != 0; break;
+            case 1048: wo.thin_cluster = std::atoi(optarg) != 0; break;
+            case 1056: wo.fat_own = std::atoi(optarg) != 0; break;
+            case 1058: wo.pair_ring = std::atoi(optarg); break;
+            case 1059: wo.dep_h_own = std::atoi(optarg) != 0; break;
+            case 1060: wo.cfl_adapt = std::atoi(optarg) != 0; break;
+            case 1061: geo.line_y = std::atof(optarg); break;
+            case 1057: wo.cfl_cert = std::atoi(optarg) != 0; if (wo.cfl_cert) wo.matrix_free = false; break;
+            case 1050: wo.problem = optarg; break;
+            case 1051: wo.mat.rho_s2 = std::atof(optarg); break;
+            case 1052: wo.mat.cp2 = std::atof(optarg); break;
+            case 1053: wo.mat.cs2 = std::atof(optarg); break;
+            case 1054: wo.interface = optarg; break;
+            case 1055: wo.pf_weights = optarg; break;
             default:
                 std::cout << "wrong arguments" << std::endl;
                 return 1;
@@ -161,6 +217,12 @@ int main(int argc, char** argv)
         std::cout << "--method agglo|ext|none" << std::endl;
         return 1;
     }
+    if (wo.problem != "coupled" && wo.problem != "free" && wo.problem != "solid2") {
+        std::cout << "--problem coupled|free|solid2" << std::endl;
+        return 1;
+    }
+    wo.mat.fluid  = (wo.problem == "coupled");
+    wo.mat.solid2 = (wo.problem == "solid2");
 
     std::cout << "    Mesh -M " << geo.mesh << " (" << mesh_kind_name(geo.mesh) << "), interface -i " << geo.lv_set
               << ", degrees " << geo.k_min << ".." << geo.degree << ", levels " << geo.l_min << ".." << geo.l_divs

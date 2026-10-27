@@ -63,12 +63,14 @@ struct simulation_options {
     double threshold = 0.3;    // -a: flagging parameter of the ill-cut cells (vartheta)
     double eta_N = -20.0;      // -e: s^N parameter: x >= 0 fixed, x < 0 |x| (k+1)^2 (-1: ProtoN)
     size_t basis = 2;          // -b: cell bases: 0 monomials of the cells, 1 of the subcells (paper), 2 orthonormal
-    size_t pairing = 1;        // -P: neighbor of an ill-cut cell: 0 ProtoN (paper), 1 largest subcell
+    size_t pairing = 1;        // -P: neighbor of an ill-cut cell: 0 ProtoN (paper), 1 largest subcell, 2 largest
+                               //   subcell with the ties broken by the closest barycenter
     size_t condensation = 1;   // -c: static condensation: 0 none, 1 local (patches), 2 algebraic
     int    curve = -1;         // -g: interface: -1 exact (implicit), 0 polyline of -r, q >= 2 polynomial of degree q, -2 degree k+2
     size_t cache_uncut = 1;    // -u: compute the local operators of the uncut cells once per shape
     double radius = 1.0/3.0;   // -R: radius of the circle/flower/sphere
     size_t square_p = 2;       // -d: square interface shifted by 0.5*10^-p
+    double line_y = 0.48;      // -i 9: the line passes through (0.5, line_y)
     size_t conditioning = 0;   // -q: compute the condition number of the stiffness matrix
     size_t sparsity = 0;       // -z: dump the sparsity pattern of the stiffness matrix
     size_t k_min = 0;          // -K: loop over the degrees k_min..k
@@ -148,7 +150,8 @@ simulation_data(int argc, char** argv, simulation_options& opts) {
               << (opts.basis == 0 ? " (monomials of the cells)" : opts.basis == 1 ? " (monomials of the subcells)" : " (orthonormal)")
               << std::endl;
     std::cout << "        Pairing of ill-cut cells   -P : " << opts.pairing
-              << (opts.pairing == 0 ? " (ProtoN)" : " (largest subcell)") << std::endl;
+              << (opts.pairing == 0 ? " (ProtoN)" : opts.pairing == 1 ? " (largest subcell)"
+                                                             : " (largest subcell, closest in the ties)") << std::endl;
     std::cout << "        Static condensation        -c : " << opts.condensation << std::endl;
     std::cout << "        Interface                  -g : ";
     if (opts.curve == -1)      std::cout << "exact (root of the level set)" << std::endl;
@@ -298,9 +301,10 @@ public:
                     T alpha = (opts.radius == T(1.0/3.0)) ? T(20) : opts.radius;
                     T a = alpha * M_PI / 180.0;
                     Eigen::Matrix<T,2,1> n(-std::sin(a), std::cos(a));
-                    out << "        Level set function         -i : Line through (0.5, 0.48) at " << alpha
+                    T y0 = T(opts.line_y);
+                    out << "        Level set function         -i : Line through (0.5, " << y0 << ") at " << alpha
                         << " degrees" << std::endl;
-                    return std::make_shared<plane_level_set<T,2>>(n, n(0)*0.5 + n(1)*0.48);
+                    return std::make_shared<plane_level_set<T,2>>(n, n(0)*0.5 + n(1)*y0);
                 }
                 case 2: {
                     T delta = 0.5*std::pow(10.0, -T(opts.square_p));
@@ -420,7 +424,7 @@ public:
             std::cout << "         Level " << l << ": " << stats.cut_cells << " cut cells, " << stats.split
                       << " split into parts, " << stats.subdivided << " with parts integrated by subdivision" << std::endl;
         if (pairing)
-            disk::make_polynomial_extension(msh, opts.debug != 0, opts.pairing != 0);
+            disk::make_polynomial_extension(msh, opts.debug != 0, opts.pairing != 0, opts.pairing == 2);
 
         return msh;
     }

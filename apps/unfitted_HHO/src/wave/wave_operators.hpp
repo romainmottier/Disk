@@ -107,12 +107,49 @@ public:
      * ill-cut subcell S to the reconstruction of this element, the test
      * functions being extended to S: sum_F (v_F - v_S, tau^+ n_S)_F over the
      * faces of S^i. Columns: primal unknowns of S [cell | faces]. */
-    dmat<T> dependent_reconstruction(const wave_element<Mesh>& S) const {
+    dmat<T> dependent_reconstruction(const wave_element<Mesh>& S, bool with_cell = false) const {
         disk::cut_scalar_basis<Mesh> cbS(S.frame, deg.kc);
         size_t cols = ncomp()*(cbS.size() + S.faces.size()*fbs);
         dmat<T> B = dmat<T>::Zero(dual_size(), cols);
         add_face_terms(B, S, cbS);
+        if (with_cell) {
+            /* cell term on S^i, (grad v_S, r^+) or (eps(v_S), tau^+) (reconstruction
+             * of the cluster, L2 product on T^i united with its dependents) */
+            auto qps = element_quadrature(msh, S, deg.kd + std::max<size_t>(deg.kc, 1) - 1);
+            auto w  = quadrature_weights(qps);
+            auto D  = basis_values(db, qps);
+            auto dC = basis_gradients<DIM>(cbS, qps);
+            for (size_t j = 0; j < DIM; j++) {
+                dmat<T> P = weighted_product(D, w, dC[j]);
+                if (E.med == medium::fluid)
+                    add_component_rows<DIM>(B, 0, P, j);
+                else
+                    add_sym_term(B, 0, P, [&](const Eigen::Matrix<T,DIM,DIM>& Ec, size_t e) { return Ec(e, j); });
+            }
+        }
         return B;
+    }
+
+    /* (phi_a, phi_b) on another element S, for the scalar basis b of this
+     * element (extension of its polynomials to S) */
+    dmat<T> scalar_mass_on(const disk::cut_scalar_basis<Mesh>& b, const wave_element<Mesh>& S) const {
+        auto qps = element_quadrature(msh, S, 2*b.degree());
+        auto V = basis_values(b, qps);
+        return weighted_product(V, quadrature_weights(qps), V);
+    }
+
+    /* mass of the dual variable for a given scalar mass M of the dual basis */
+    dmat<T> dual_mass_from(const dmat<T>& M, const materials<T>* mt) const {
+        if (E.med == medium::fluid) {
+            T c = mt ? mt->rho_f : T(1);
+            return c * vector_mass<DIM>(M);
+        }
+        T a = 1, beta = 0;
+        if (mt) {
+            a = 1.0/(2.0*mt->mu());
+            beta = mt->lambda()/(DIM*mt->lambda() + 2.0*mt->mu());
+        }
+        return a * (sym_mass(M) - beta * trace_mass(M));
     }
 
     /* (u_S - u^+, w_S - w^+) on the part of this element, for the scalar
