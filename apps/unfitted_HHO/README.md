@@ -32,7 +32,7 @@ agglomeration, see *Boundary value correction*.
 | `-d` | square interface shifted by δ = 0.5·10^-d (coarsest mesh only: on finer meshes its sides lie on mesh lines) | 2 |
 | `-t` | test case: 0 (56), 1 (57), 2 (58a), 3 (58b), 4 (59), 5 contrast for any interface: u_i = ∏ sin(π x_d) / κ_i (1, 2, 3 need the circle or the sphere); `-p 2`, `-p 3`: 0 contrast ρ⁶/κ_i (circle, sphere), 1 discontinuous ∏ cos / ∏ sin, 2 patch test (plane), 3 geometric checks, 4 jumps (59) as `-p 0`/`-p 1` | 0 |
 | `-m` | contrast κ₂ = 10^m κ₁ | 0 |
-| `-g` | interface in the cut cells: -1 exact (root of the level set), 0 polyline of `-r` (paper), q ≥ 2 polynomial of degree q, -2 polynomial of degree k+2 (2D) | -1 |
+| `-g` | interface in the cut cells: -1 exact (root of the level set), 0 polyline of `-r` (paper), q ≥ 2 polynomial of degree q, -2 polynomial of degree k+2 (2D), -3 sub-triangulation / sub-tetrahedralization (2D: as 0; 3D: cut cells split into tetrahedra refined `-r` times near Γ, Γ plane in each final tetrahedron, faces with the polyline of 2^r segments; use a small `-r`) | -1 |
 | `-r` | polyline of 2^r segments in each cut cell (`-g 0`, and fallback of the curved interfaces) | 8 |
 | `-a` | flagging parameter ϑ of the ill-cut cells (0: no flagged cell) | 0.3 |
 | `-b` | cell bases: 0 scaled monomials of the cells, 1 scaled monomials of the subcells (paper), 2 orthonormal | 2 |
@@ -49,7 +49,7 @@ agglomeration, see *Boundary value correction*.
 | `-v` | `-p 2`, `-p 3`: variant: `full`, `taylor` (no γ_T), `gam` (γ_T, m = 0), `naive` (no correction), `ext` (extended data, consistency check) | full |
 | `-T` | `-p 2`, `-p 3`: order m of the Taylor correction (-1: m(k) = ⌈(k − 1/2)/2⌉) | -1 |
 | `-E` | `-p 2`, `-p 3`: interface penalty η κ₁/h_T | 1 |
-| `-n` | `-p 2`, `-p 3`: 2^n chords per cut cell (2D) | 0 |
+| `-n` | `-p 2`, `-p 3`: 2^n chords per cut cell (2D); n > 0 in 3D: sub-tetrahedralization of n levels instead of the triangulated loop of chords | 0 |
 | `-Q` | `-p 2`, `-p 3`: degree added to all the quadratures (verification) | 0 |
 | `-A` | `-p 2`, `-p 3`: weight of s°: x ≥ 0 fixed, x < 0 (k+1)^\|x\| (`-A -1`: (k+1), as `-p 0`/`-p 1`) | 1 (ProtoN) |
 | `-S` | `-p 2`, `-p 3`: solver: 0 Pardiso LU, 1 Pardiso LU for a symmetric pattern, 2 GMRES preconditioned by the Cholesky factorization of the symmetric part | 0 |
@@ -443,7 +443,11 @@ correction for elliptic interface problems*), ported from ProtoN
   3D the chords of the cut faces (conforming between neighbors) and a
   triangulation of their loop with vertices on Γ, chosen to minimize the
   largest circumradius (`cutgeo::build_flat_cut_polyhedron`). All the
-  integrals are on straight subcells, faces and interface pieces.
+  integrals are on straight subcells, faces and interface pieces. With
+  `-n n`, n > 0, in 3D the cut cells are sub-tetrahedralized instead (n
+  levels of Bey's splitting near Γ, Γ plane in each final tetrahedron, faces
+  with a polyline of 2^n segments): with `-v naive`, this is the usual
+  approach without correction that the boundary value correction avoids.
 * The geometric error is corrected at the quadrature nodes x of Γ_h:
   ρ_h(x) with φ(x + ρ_h n_h) = 0, Taylor operator
   T_m w = Σ_{j≤m} ρ_h^j/j! ∂^j_{n_h} w on the trial functions (m(k) =
@@ -502,8 +506,13 @@ not positive definite, e.g. k = 3 on the flowers), the geometry is 3-11
 times and the assembly 1.5-2 times cheaper than with `-p 0`, but the solve
 1.3-2.1 times more expensive in 3D: total time -7 % (sphere, tetrahedra,
 k = 3) to +51 % (3D flower, hexahedra, k = 2), and 2.7 times in 2D on fine
-meshes (47 GMRES iterations; LU is cheaper in 2D); the quadratures on a refined
-interface (`-g 0 -r 8`) are slower in 2D and on tetrahedra. The method
+meshes (47 GMRES iterations; LU is cheaper in 2D). The usual approach, the
+same method without correction on a sub-triangulation of the cut cells
+(`-v naive -n r`), is far more expensive: in 2D, 2^8 chords per cut cell are
+still 50 times less accurate; in 3D, r = 3 is 17-23 times slower and up to 39
+times less accurate, each level multiplies the time by about 4, and the
+projection to r = 6 (`scripts/run_bvc_paper.py --only projection`) gives
+1400-1700 times the time of the boundary value correction. The method
 assumes κ₁ ≤ κ₂ (Ω₁, where the interface conditions are imposed, is the less
 diffusive side). Recommended BVC settings:
 `-A -1 -S 2`; paper campaign and figures: `scripts/run_bvc_paper.py`

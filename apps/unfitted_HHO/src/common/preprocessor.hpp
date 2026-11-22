@@ -64,7 +64,7 @@ struct simulation_options {
     size_t basis = 2;          // -b: cell bases: 0 monomials of the cells, 1 of the subcells (paper), 2 orthonormal
     size_t pairing = 1;        // -P: neighbor of an ill-cut cell: 0 ProtoN (paper), 1 largest subcell
     size_t condensation = 1;   // -c: static condensation: 0 none, 1 local (patches), 2 algebraic
-    int    curve = -1;         // -g: interface: -1 exact (implicit), 0 polyline of -r, q >= 2 polynomial of degree q, -2 degree k+2
+    int    curve = -1;         // -g: interface: -1 exact (implicit), 0 polyline of -r, q >= 2 polynomial of degree q, -2 degree k+2, -3 sub-triangulation / sub-tetrahedralization (-r levels)
     size_t cache_uncut = 1;    // -u: compute the local operators of the uncut cells once per shape
     double radius = 1.0/3.0;   // -R: radius of the circle/flower/sphere
     size_t square_p = 2;       // -d: square interface shifted by 0.5*10^-p
@@ -80,7 +80,7 @@ struct simulation_options {
     std::string bvc_variant = "full"; // -v: full, taylor, gam, naive, ext
     int    bvc_taylor = -1;    // -T: order m of the Taylor correction (-1: m(k) = ceil((k - 1/2)/2))
     double bvc_eta = 1.0;      // -E: interface penalty eta kappa_1/h_T
-    size_t bvc_chords = 0;     // -n: 2^n chords per cut cell (2D)
+    size_t bvc_chords = 0;     // -n: 2^n chords per cut cell (2D), sub-tetrahedralization of n levels if n > 0 (3D)
     size_t bvc_quad_extra = 0; // -Q: degree added to all the quadratures (verification)
     double bvc_stab = 1.0;     // -A: weight of s° (x >= 0 fixed, x < 0 (k+1)^|x|)
     size_t bvc_solver = 0;     // -S: 0 Pardiso LU, 1 Pardiso LU structurally symmetric,
@@ -153,6 +153,8 @@ simulation_data(int argc, char** argv, simulation_options& opts) {
     if (opts.curve == -1)      std::cout << "exact (root of the level set)" << std::endl;
     else if (opts.curve == -2) std::cout << "polynomial of degree k+2" << std::endl;
     else if (opts.curve == 0)  std::cout << "0 (polyline of 2^r segments)" << std::endl;
+    else if (opts.curve == -3) std::cout << "sub-triangulation (2D: polyline of 2^r segments), "
+                                         << "sub-tetrahedralization (3D: r levels)" << std::endl;
     else                       std::cout << "polynomial of degree " << opts.curve << std::endl;
     std::cout << "        Local refinement           -x : " << opts.refinement
               << (opts.refinement > 0 ? " (cells not cut once, if any)" : " (none)") << std::endl;
@@ -194,6 +196,13 @@ geometry_options(const simulation_options& opts, size_t k)
         g.kind = disk::interface_kind::implicit;
     else if (opts.curve == 0)
         g.kind = disk::interface_kind::polyline;
+    else if (opts.curve == -3) {
+        /* 2D: as -g 0; 3D: cut cells split into tetrahedra refined r times
+         * near the interface, faces with the polyline of 2^r segments */
+        g.kind = disk::interface_kind::polyline;
+        g.subdivide = true;
+        g.subdivision_levels = opts.int_refsteps;
+    }
     else {
         g.kind = disk::interface_kind::polynomial;
         g.degree = (opts.curve < 0) ? k + 2 : size_t(opts.curve);

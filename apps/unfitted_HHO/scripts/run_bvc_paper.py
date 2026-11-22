@@ -28,8 +28,14 @@ Groups:
                solution), hexahedra and tetrahedra, k = 0..3
   geometries   other interfaces (ellipse/ellipsoid, rounded square/cube,
                annulus/torus) with the jumps (59), local refinement -x
+  projection   (only with --only projection) sub-tetrahedralization on coarse
+               meshes, r = 3, 4, 5: factors per level of the time and of the
+               geometric error, to project r = 4, 5, 6 on the finest meshes
   efficiency   error against wall time: BVC against the quadratures on the
-               curved geometry (-p0, -p1)
+               exact curved interface (-p0 -g -1) and against the method
+               without correction on a sub-triangulation (2D: 2^r chords per
+               cut cell) or a sub-tetrahedralization (3D: r levels) of the cut
+               cells (-p3 -v naive -n r)
 
 BVC settings: weight (k+1) kappa_i/h_T of s° (-A -1), GMRES preconditioned by
 the Cholesky factorization of the symmetric part (-S 2), default pairing,
@@ -166,7 +172,14 @@ EFF_CASES = {   # name: (mesh, problem, k, [(N0, levels), ...] of the two famili
     '3d_sphere_tet': (4, 'contrast', 3, [(4, 2), (5, 2)]),
     '3d_flower_hex': (3, 'jumps', 2, [(8, 2), (6, 2)]),
 }
-EFF_METHODS = ['p3', 'p0', 'g0r8', 'g0r4']   # BVC, exact curved interface, refined interface r = 8, 4
+# without correction on a sub-triangulation (2D: 2^r chords per cut cell) or a
+# sub-tetrahedralization (3D: r levels of Bey's splitting) of the cut cells
+EFF_SUB = {2: [2, 4, 6, 8], 3: [1, 2, 3]}
+
+
+def eff_methods(case):
+    """BVC, exact curved interface, sub-triangulation / sub-tetrahedralization"""
+    return ['p3', 'p0'] + [f'st{r}' for r in EFF_SUB[2 if case.startswith('2d') else 3]]
 
 
 def eff_name(case, m, k, N0, first):
@@ -174,23 +187,52 @@ def eff_name(case, m, k, N0, first):
 
 
 def eff_jobs():
-    """efficiency: one run at a time; BVC (extension, proposed settings), and
-    the quadratures on the exact curved interface (-p0 -g -1) or on a refined
-    interface (-p0 -g 0 -r r), polynomial extension"""
+    """efficiency: one run at a time; BVC (extension, proposed settings), the
+    quadratures on the exact curved interface (-p0 -g -1), and the method
+    without correction (same code and settings, data on Gamma) on a
+    sub-triangulation / sub-tetrahedralization of the cut cells, polynomial
+    extension"""
     J = []
     for case, (M, prob, k, fams) in EFF_CASES.items():
         t = '-t1 -m4 -i0' if prob == 'contrast' else '-t4 -i7'
         for j, (N0, L) in enumerate(fams):
-            for m in EFF_METHODS:
+            for m in eff_methods(case):
                 if m == 'p3':
                     a = f'-p3 -M{M} -x0 {t.replace("-t1", "-t0")} -N{N0} -K{k} -k{k} -l{L} {BVC}'
                 elif m == 'p0':
                     a = f'-p0 -M{M} -x0 {t} -N{N0} -K{k} -k{k} -l{L}'
                 else:
-                    # the refined interface cannot be built on the mesh N = 8 of the 3D flower
+                    # the polylines of 2^r segments of the cut faces (ProtoN's refinement) cannot be
+                    # built on the mesh N = 8 of the 3D flower
                     lmin = ' -L1' if (case == '3d_flower_hex' and N0 == 8) else ''
-                    a = f'-p0 -M{M} -x0 {t} -N{N0} -K{k} -k{k}{lmin} -l{L} -g 0 -r {m[3:]}'
+                    a = (f'-p3 -M{M} -x0 {t.replace("-t1", "-t0")} -N{N0} -K{k} -k{k}{lmin} -l{L} {BVC}'
+                         f' -v naive -n {m[2:]}')
                 J.append(('efficiency', eff_name(case, m, k, N0, j == 0), a, mem3d(M, k, N0 * 2**L, 3), 0))
+    return J
+
+
+# projection of the sub-tetrahedralization to r = 4, 5, 6 on the finest meshes of the efficiency
+# cases: factors per level of the time (geometry + assembly) and of the geometric part of the
+# error, measured on a coarse mesh with r = 3, 4, 5 (the time per cut cell does not depend on the
+# mesh, the solution does not depend on r)
+PROJ_CASES = {'3d_sphere_hex': 8, '3d_sphere_tet': 5, '3d_flower_hex': 6}   # coarse mesh N
+PROJ_R = [3, 4, 5]
+
+
+def proj_name(case, r):
+    return f'proj_{case}_st{r}_N{PROJ_CASES[case]}'
+
+
+def proj_jobs():
+    """projection: coarse meshes, r = 3, 4, 5, one run at a time on 12 threads, as the efficiency
+    runs (DISKPP_CUT_CACHE_GB = 40: the quadratures of r = 5 exceed the default budget)"""
+    J = []
+    for case, N in PROJ_CASES.items():
+        M, prob, k, _ = EFF_CASES[case]
+        t = '-t0 -m4 -i0' if prob == 'contrast' else '-t4 -i7'
+        for r in PROJ_R:
+            a = f'-p3 -M{M} -x0 {t} -N{N} -K{k} -k{k} -l0 {BVC} -v naive -n {r}'
+            J.append(('projection', proj_name(case, r), a, {3: 4.0, 4: 20.0, 5: 56.0}[r], 12))
     return J
 
 
@@ -815,10 +857,22 @@ def plot(outdir):
             legend_k(axs[row, j], [1, 2, 3])
     save(fig, 'geometries')
 
-    # C5: efficiency: boundary value correction (flat interface) against the quadratures on a
-    # refined interface (polyline of 2^r segments per cut face/cell) and on the exact curved interface
-    METH = [('p3', 'flat, BVC', RED, '^', '-', False), ('p0', 'curved, exact', BLUE, 'D', '--', True),
-            ('g0r8', 'polyline $r = 8$', BLACK, 'o', '--', True), ('g0r4', 'polyline $r = 4$', GRAY, 's', '--', True)]
+    # C5: efficiency: boundary value correction (flat interface) against the quadratures on the exact
+    # curved interface and against the method without correction on a sub-triangulation (2D: 2^r
+    # chords per cut cell) or a sub-tetrahedralization (3D: r levels) of the cut cells
+    SUBCOL = ['#bdbdbd', '#8c8c8c', '#525252', '#000000']
+    SUBMK = ['o', 's', 'v', 'p']
+
+    def eff_meth(case):
+        sub = EFF_SUB[2 if case.startswith('2d') else 3]
+        M = [('p3', 'flat, BVC', 'BVC', RED, '^', '-'), ('p0', 'curved, exact', 'exact', BLUE, 'D', '--')]
+        for j, r in enumerate(sub):
+            c = SUBCOL[j + len(SUBCOL) - len(sub)]
+            if case.startswith('2d'):
+                M.append((f'st{r}', f'sub-triangulation, $2^{{{r}}}$ chords', f'$2^{{{r}}}$', c, SUBMK[j], ':'))
+            else:
+                M.append((f'st{r}', f'sub-tetrahedralization, $r = {r}$', f'$r={r}$', c, SUBMK[j], ':'))
+        return M
     EFF = [('2d_flower', 3, '2D flower'), ('3d_sphere_hex', 2, 'sphere, hexahedra'),
            ('3d_sphere_tet', 3, 'sphere, tetrahedra'), ('3d_flower_hex', 2, '3D flower, hexahedra')]
 
@@ -829,16 +883,89 @@ def plot(outdir):
                 if 'h' in lv:
                     u[round(lv['h'], 12)] = lv
         return [u[h] for h in sorted(u, reverse=True)]
-    eff = {(case, m): eff_levels(case, m, k) for case, k, _ in EFF for m, *_ in METH}
+    eff = {(case, m[0]): eff_levels(case, m[0], k) for case, k, _ in EFF for m in eff_meth(case)}
+
+    def tg(x):
+        return x['t_mesh'] + x['t_asm']
+
+    def projection(case):
+        """sub-tetrahedralization r = 4, 5, 6 on the finest mesh. Time: geometry + assembly of r = 3
+        times the factors per level measured on the coarse mesh (the time per cut cell does not
+        depend on the mesh; the factor 5 -> 6 is taken equal to 4 -> 5), same solution time.
+        H1 error: e_inf + (e_3 - e_inf) q^-(r-3), e_inf the error with the exact curved interface,
+        q = (e_1 - e_2)/(e_2 - e_3) the decay of the geometric error measured on the finest mesh
+        (on the coarse meshes, the geometric error is below the discretization error for r >= 4)"""
+        if case not in PROJ_CASES or any(not eff[(case, m)] for m in ('st1', 'st2', 'st3', 'p0')):
+            return None
+        c = {}
+        for r in PROJ_R:
+            lv = CS.parse(os.path.join(outdir, proj_name(case, r)))
+            lv = [x for x in lv if 'h' in x and 't_asm' in x]
+            if not lv:
+                return None
+            c[r] = lv[-1]
+        f = eff[(case, 'st3')][-1]
+
+        def at(m):
+            x = [y for y in eff[(case, m)] if abs(y['h'] - f['h']) < 1e-9 * f['h']]
+            return x[0] if x else None
+        e1, e2, ex = at('st1'), at('st2'), at('p0')
+        if e1 is None or e2 is None or ex is None:
+            return None
+        rho = {4: tg(c[4]) / tg(c[3]), 5: tg(c[5]) / tg(c[4])}
+        rho[6] = rho[5]
+        q = (e1['H1'] - e2['H1']) / (e2['H1'] - f['H1'])
+        einf = ex['H1']
+        out, t = {}, tg(f)
+        for r in (4, 5, 6):
+            t *= rho[r]
+            out[r] = dict(t_mesh=0.0, t_asm=t, t_solve=f['t_solve'], H1=einf + (f['H1'] - einf) * q ** (3 - r))
+        return dict(levels=out, rho=rho, q=q, coarse=c, finest=f, einf=einf)
+    proj = {case: projection(case) for case, _, _ in EFF}
+    # summary of the projection (text of the paper)
+    with open(os.path.join(figs, 'projection.txt'), 'w') as fp:
+        for case, k, title in EFF:
+            pj = proj[case]
+            b = eff[(case, 'p3')][-1] if eff[(case, 'p3')] else None
+            if pj is None or b is None:
+                continue
+            tb = tg(b) + b['t_solve']
+            f = pj['finest']
+            fp.write(f"{case} k={k}, h={f['h']:.4f}: BVC t={tb:.1f} s H1={b['H1']:.3e}; exact curved H1={pj['einf']:.3e}; "
+                     f"time factors rho4={pj['rho'][4]:.2f} rho5={pj['rho'][5]:.2f} (coarse mesh), q={pj['q']:.2f} "
+                     f"(finest mesh); r=3 (measured) t={tg(f) + f['t_solve']:.1f} s = {(tg(f) + f['t_solve']) / tb:.0f} x BVC "
+                     f"H1={f['H1']:.3e} = {f['H1'] / b['H1']:.2f} x BVC\n")
+            for r, x in pj['levels'].items():
+                t = x['t_asm'] + x['t_solve']
+                fp.write(f"    r={r} (projected): t={t:.0f} s = {t / 3600:.1f} h = {t / tb:.0f} x BVC, "
+                         f"H1={x['H1']:.3e} = {x['H1'] / b['H1']:.2f} x BVC\n")
+    print(open(os.path.join(figs, 'projection.txt')).read())
+
     fig, axs = plt.subplots(2, 2, figsize=(7.2, 6.0))
     for ax, (case, k, title) in zip(axs.flat, EFF):
-        for m, lab, col, mk, ls, op in METH:
+        errs = []
+        for m, lab, _, col, mk, ls in eff_meth(case):
             lv = eff[(case, m)]
             if not lv:
                 continue
+            errs += [x['H1'] for x in lv if 'H1' in x]
             ax.loglog([x['t_mesh'] + x['t_asm'] + x['t_solve'] for x in lv], [x.get('H1', float('nan')) for x in lv],
-                      color=col, marker=mk, linestyle=ls, label=lab, zorder=3,
-                      markerfacecolor='white' if op else col, markeredgecolor=col, markeredgewidth=1.0)
+                      color=col, marker=mk, linestyle=ls, label=lab, zorder=3, markeredgecolor=col)
+        pj = proj[case]
+        if pj is not None:
+            f = pj['finest']
+            ts = [tg(f) + f['t_solve']] + [x['t_asm'] + x['t_solve'] for x in pj['levels'].values()]
+            es = [f['H1']] + [x['H1'] for x in pj['levels'].values()]
+            ax.loglog(ts, es, color=BLACK, linestyle=(0, (1, 2)), linewidth=0.8, zorder=2)
+            ax.loglog(ts[1:], es[1:], color=BLACK, marker='*', markersize=6, linestyle='none', zorder=3,
+                      label='projection, $r = 4, 5, 6$')
+            for r, t, e in zip((4, 5, 6), ts[1:], es[1:]):
+                ax.annotate(f'$r={r}$', (t, e), xytext=(3, 3), textcoords='offset points', fontsize=5.5)
+            ax.set_xlim(right=4 * max(ts))
+        if errs:
+            # room for the legend below the curves
+            span = math.log10(max(errs) / min(errs))
+            ax.set_ylim(min(errs) / 10 ** (0.65 * span), max(errs) * 10 ** (0.12 * span))
         ax.set_xlabel('wall time [s]')
         ax.set_ylabel(QLAB['H1'])
         tag(ax, f'{title}, $k={k}$', loc='upper right')
@@ -848,7 +975,8 @@ def plot(outdir):
     fig, axs = plt.subplots(1, 4, figsize=(7.2, 2.9))
     PARTS = [('t_mesh', 'geometry', '#d9d9d9'), ('t_asm', 'assembly', '#8c8c8c'), ('t_solve', 'solution', '#262626')]
     for ax, (case, k, title) in zip(axs, EFF):
-        for j, (m, lab, col, mk, ls, op) in enumerate(METH):
+        meth = eff_meth(case)
+        for j, (m, lab, short, col, mk, ls) in enumerate(meth):
             lv = eff[(case, m)]
             if not lv:
                 continue
@@ -860,12 +988,29 @@ def plot(outdir):
                 bottom += x[key]
             ax.annotate(f"{x.get('H1', float('nan')):.1e}".replace('e-0', 'e-'), (j, bottom), xytext=(0, 2),
                         textcoords='offset points', ha='center', va='bottom', fontsize=5.5, rotation=90)
-        ax.set_xticks(range(len(METH)))
-        ax.set_xticklabels(['BVC', 'exact', '$r=8$', '$r=4$'], fontsize=6.5)
+        labels = [mm[2] for mm in meth]
+        pj = proj[case]
+        if pj is not None:
+            # projected sub-tetrahedralization: geometry + assembly (hatched) and solution
+            for r, x in pj['levels'].items():
+                j = len(labels)
+                ax.bar(j, x['t_asm'], width=0.7, color='white', edgecolor=BLACK, hatch='////', linewidth=0.8, zorder=3)
+                ax.bar(j, x['t_solve'], bottom=x['t_asm'], width=0.7, color=PARTS[2][2], edgecolor=BLACK,
+                       linewidth=0.8, zorder=3)
+                ax.annotate(f"{x['H1']:.1e}".replace('e-0', 'e-'), (j, x['t_asm'] + x['t_solve']), xytext=(0, 2),
+                            textcoords='offset points', ha='center', va='bottom', fontsize=5.5, rotation=90)
+                labels.append(f'$r={r}^*$')
+        ax.set_xticks(range(len(labels)))
+        ax.set_xticklabels(labels, fontsize=6, rotation=90)
         ax.grid(axis='x', visible=False)
         ax.set_title(f'{title}, $k={k}$', fontsize=7.5)
-        top = max(sum(lv[-1][key] for key, _, _ in PARTS) for lv in (eff[(case, m)] for m, *_ in METH) if lv)
-        ax.set_ylim(0, 1.75 * top)
+        ax.set_yscale('log')
+        tops = [sum(lv[-1][key] for key, _, _ in PARTS) for lv in (eff[(case, mm[0])] for mm in meth) if lv]
+        if pj is not None:
+            tops += [x['t_asm'] + x['t_solve'] for x in pj['levels'].values()]
+        lows = [lv[-1]['t_mesh'] for lv in (eff[(case, mm[0])] for mm in meth) if lv]
+        if tops:
+            ax.set_ylim(0.5 * min(lows), 20 * max(tops))
         from matplotlib.patches import Patch
         ax.legend(handles=[Patch(facecolor=pc, edgecolor='black', linewidth=0.6, label=plab) for _, plab, pc in PARTS],
                   loc='upper left', fontsize=5.5, handlelength=1.2, borderpad=0.3, labelspacing=0.2)
@@ -1002,10 +1147,11 @@ if __name__ == '__main__':
     groups = a.only.split(',') if a.only else None
     J = [j for j in jobs() if groups is None or j[0] in groups]
     E = [j for j in eff_jobs() if groups is None or 'efficiency' in groups]
+    P = [j for j in proj_jobs() if groups is not None and 'projection' in groups]
     if a.list:
-        for g, n, x, m, t in J + E:
+        for g, n, x, m, t in J + E + P:
             print(f'{g:12s} {n:40s} {m:5.1f} GB   {x}')
-        print(len(J) + len(E), 'runs')
+        print(len(J) + len(E) + len(P), 'runs')
         sys.exit(0)
     if a.run:
         os.makedirs(a.outdir, exist_ok=True)
@@ -1013,7 +1159,7 @@ if __name__ == '__main__':
         done_path = os.path.join(a.outdir, 'done.txt')
         if os.path.exists(done_path):
             changed = set()
-            for g, n, x, m, t in J + E:
+            for g, n, x, m, t in J + E + P:
                 f = os.path.join(a.outdir, n, 'args.txt')
                 if os.path.exists(f) and open(f).read().strip() != x.strip():
                     changed.add(n)
@@ -1025,6 +1171,8 @@ if __name__ == '__main__':
         # efficiency: one run at a time, fixed number of threads
         run_jobs([(n, x, m, a.eff_threads) for g, n, x, m, t in E], os.path.abspath(a.binary), a.outdir,
                  1e9, a.eff_threads)
+        # projection (only with --only projection): one run at a time
+        run_jobs([(n, x, m, t) for g, n, x, m, t in P], os.path.abspath(a.binary), a.outdir, a.mem, 12)
     saved = plot(a.outdir) if a.plot else None
     if a.paper:
         import glob, shutil

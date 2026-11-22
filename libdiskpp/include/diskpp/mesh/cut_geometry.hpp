@@ -1438,14 +1438,17 @@ add_triangle_quadrature(std::vector<quadrature_point<T,3>>& ret, size_t degree,
     }
 }
 
-/* Quadratures of the parts of the tetrahedron "tet" (degree "degree"),
- * refined "levels" times (8 subtetrahedra, Bey's splitting): in each final
- * tetrahedron, the interface is approximated by the plane polygon through
- * its intersection points with the edges (exact roots of the level set). */
-template<typename T, typename LS>
+/* Simplices of the parts of the tetrahedron "tet" refined "levels" times (8
+ * subtetrahedra, Bey's splitting): in each final tetrahedron, the interface
+ * is approximated by the plane polygon through its intersection points with
+ * the edges (exact roots of the level set). add_tet(neg, a, b, c, d) receives
+ * the tetrahedra of the parts (neg: negative side), add_tri(a, b, c, n) the
+ * triangles of the interface, n pointing from the negative to the positive
+ * side. */
+template<typename T, typename LS, typename AddTet, typename AddTri>
 void
-subdivide_tetrahedron(const std::array<point<T,3>, 4>& tet, const LS& ls, size_t levels, size_t degree,
-                      cut_quadratures<T,3>& out)
+subdivide_tetrahedron_simplices(const std::array<point<T,3>, 4>& tet, const LS& ls, size_t levels,
+                                const AddTet& add_tet, const AddTri& add_tri)
 {
     if (levels > 0) {
         std::array<T,4> f;
@@ -1463,7 +1466,7 @@ subdivide_tetrahedron(const std::array<point<T,3>, 4>& tet, const LS& ls, size_t
         T gn = ls.gradient(g).norm();
         bool far = std::abs(ls(g)) > 2.0 * gn * r;
         if ((all_neg || all_pos) && far) {
-            add_tetrahedron_quadrature(all_neg ? out.neg : out.pos, degree, tet[0], tet[1], tet[2], tet[3]);
+            add_tet(all_neg, tet[0], tet[1], tet[2], tet[3]);
             return;
         }
         auto m = [&](size_t i, size_t j) { return (tet[i] + tet[j]) / T(2); };
@@ -1473,7 +1476,7 @@ subdivide_tetrahedron(const std::array<point<T,3>, 4>& tet, const LS& ls, size_t
             {p01, p02, p03, p13}, {p01, p02, p12, p13}, {p02, p03, p13, p23}, {p02, p12, p13, p23}
         }};
         for (auto& s : sub)
-            subdivide_tetrahedron(s, ls, levels - 1, degree, out);
+            subdivide_tetrahedron_simplices(s, ls, levels - 1, add_tet, add_tri);
         return;
     }
 
@@ -1486,7 +1489,7 @@ subdivide_tetrahedron(const std::array<point<T,3>, 4>& tet, const LS& ls, size_t
         nneg += neg[i] ? 1 : 0;
     }
     if (nneg == 0 || nneg == 4) {
-        add_tetrahedron_quadrature(nneg == 4 ? out.neg : out.pos, degree, tet[0], tet[1], tet[2], tet[3]);
+        add_tet(nneg == 4, tet[0], tet[1], tet[2], tet[3]);
         return;
     }
 
@@ -1511,18 +1514,15 @@ subdivide_tetrahedron(const std::array<point<T,3>, 4>& tet, const LS& ls, size_t
         n /= nn;
         if (n.dot((xneg - a).to_vector()) > 0)
             n = -n;
-        size_t before = out.itf.size();
-        add_triangle_quadrature(out.itf, degree, a, b, c);
-        for (size_t k = before; k < out.itf.size(); k++)
-            out.normals.push_back(n);
+        add_tri(a, b, c, n);
     };
 
     /* prism (a, b, c | a', b', c'), a' facing a */
-    auto add_prism = [&](std::vector<quadrature_point<T,3>>& dst, const point<T,3>& a, const point<T,3>& b,
+    auto add_prism = [&](bool side_neg, const point<T,3>& a, const point<T,3>& b,
                          const point<T,3>& c, const point<T,3>& a2, const point<T,3>& b2, const point<T,3>& c2) {
-        add_tetrahedron_quadrature(dst, degree, a, b, c, a2);
-        add_tetrahedron_quadrature(dst, degree, b, c, a2, b2);
-        add_tetrahedron_quadrature(dst, degree, c, a2, b2, c2);
+        add_tet(side_neg, a, b, c, a2);
+        add_tet(side_neg, b, c, a2, b2);
+        add_tet(side_neg, c, a2, b2, c2);
     };
 
     if (nneg == 1 || nneg == 3) {
@@ -1537,10 +1537,8 @@ subdivide_tetrahedron(const std::array<point<T,3>, 4>& tet, const LS& ls, size_t
             if (k != i)
                 o[c++] = k;
         auto qa = q(i, o[0]), qb = q(i, o[1]), qc = q(i, o[2]);
-        auto& alone = neg[i] ? out.neg : out.pos;
-        auto& others = neg[i] ? out.pos : out.neg;
-        add_tetrahedron_quadrature(alone, degree, tet[i], qa, qb, qc);
-        add_prism(others, tet[o[0]], tet[o[1]], tet[o[2]], qa, qb, qc);
+        add_tet(neg[i], tet[i], qa, qb, qc);
+        add_prism(!neg[i], tet[o[0]], tet[o[1]], tet[o[2]], qa, qb, qc);
         add_interface(qa, qb, qc, neg[i] ? tet[i] : tet[o[0]]);
         return;
     }
@@ -1555,10 +1553,72 @@ subdivide_tetrahedron(const std::array<point<T,3>, 4>& tet, const LS& ls, size_t
             b[nb++] = k;
     }
     auto q_ik = q(a[0], b[0]), q_il = q(a[0], b[1]), q_jk = q(a[1], b[0]), q_jl = q(a[1], b[1]);
-    add_prism(out.neg, tet[a[0]], q_ik, q_il, tet[a[1]], q_jk, q_jl);
-    add_prism(out.pos, tet[b[0]], q_ik, q_jk, tet[b[1]], q_il, q_jl);
+    add_prism(true, tet[a[0]], q_ik, q_il, tet[a[1]], q_jk, q_jl);
+    add_prism(false, tet[b[0]], q_ik, q_jk, tet[b[1]], q_il, q_jl);
     add_interface(q_ik, q_il, q_jl, tet[a[0]]);
     add_interface(q_ik, q_jl, q_jk, tet[a[0]]);
+}
+
+/* Quadratures of the parts of the tetrahedron "tet" (degree "degree"),
+ * refined "levels" times (see subdivide_tetrahedron_simplices) */
+template<typename T, typename LS>
+void
+subdivide_tetrahedron(const std::array<point<T,3>, 4>& tet, const LS& ls, size_t levels, size_t degree,
+                      cut_quadratures<T,3>& out)
+{
+    using point3 = point<T,3>;
+    subdivide_tetrahedron_simplices(tet, ls, levels,
+        [&](bool neg, const point3& a, const point3& b, const point3& c, const point3& d) {
+            add_tetrahedron_quadrature(neg ? out.neg : out.pos, degree, a, b, c, d);
+        },
+        [&](const point3& a, const point3& b, const point3& c, const Eigen::Matrix<T,3,1>& n) {
+            size_t before = out.itf.size();
+            add_triangle_quadrature(out.itf, degree, a, b, c);
+            for (size_t k = before; k < out.itf.size(); k++)
+                out.normals.push_back(n);
+        });
+}
+
+/* Symmetric rule of degree "degree" on the reference tetrahedron (Xiao and
+ * Gimbutas, positive weights summing to 1/6: 23 points for the degree 6
+ * against 125 for the collapsed rule), the collapsed rule above degree 15 */
+template<typename T>
+const std::vector<std::pair<std::array<T,3>, T>>&
+reference_tetrahedron_rule_sym(size_t degree) {
+
+    static std::map<size_t, std::vector<std::pair<std::array<T,3>, T>>> cache;
+    auto it = cache.find(degree);
+    if (it != cache.end())
+        return it->second;
+
+    if (degree > 15) {
+        cache[degree] = reference_tetrahedron_rule<T>(degree);
+        return cache[degree];
+    }
+    std::vector<std::pair<std::array<T,3>, T>> rule;
+    for (auto& qp : disk::quadrature::arbq(degree, point<T,3>(0,0,0), point<T,3>(1,0,0),
+                                           point<T,3>(0,1,0), point<T,3>(0,0,1)))
+        rule.push_back(std::make_pair(std::array<T,3>{qp.point().x(), qp.point().y(), qp.point().z()},
+                                      qp.weight()));
+    cache[degree] = rule;
+    return cache[degree];
+}
+
+/* Quadrature of the tetrahedron t by the symmetric rule */
+template<typename T>
+void
+add_tetrahedron_quadrature_sym(std::vector<quadrature_point<T,3>>& ret, size_t degree,
+                               const std::array<point<T,3>, 4>& t)
+{
+    Eigen::Matrix<T,3,3> J;
+    J.col(0) = (t[1] - t[0]).to_vector();
+    J.col(1) = (t[2] - t[0]).to_vector();
+    J.col(2) = (t[3] - t[0]).to_vector();
+    T det = std::abs(J.determinant());
+    for (auto& qp : reference_tetrahedron_rule_sym<T>(degree)) {
+        Eigen::Matrix<T,3,1> x = t[0].to_vector() + J * Eigen::Matrix<T,3,1>(qp.first[0], qp.first[1], qp.first[2]);
+        ret.push_back(make_qp(point<T,3>(x), qp.second * det));
+    }
 }
 
 /***************************************************************************/
@@ -2076,6 +2136,7 @@ struct cut_polyhedron_options {
     size_t refine_levels = 8;       // polyline of the faces where the implicit interface fails
     size_t subdivision_levels = 3;  // fallback
     bool   flat = false;            // flat interface (see build_flat_cut_polyhedron)
+    bool   subdivide = false;       // sub-tetrahedralization: all the cut polyhedra integrated by subdivision
 };
 
 /* Cut of a convex polyhedron by a flat interface, made of the chords of its
@@ -2440,6 +2501,10 @@ build_flat_cut_polyhedron(cut_polyhedron<T>& P, const LS& ls)
  * the polyhedra where the patch cannot be built are split by the plane
  * through the middle of their interface, orthogonal to its largest extent,
  * up to max_depth times, then integrated by subdivision. */
+template<typename T>
+std::vector<std::array<point<T,3>, 4>>
+polyhedron_tetrahedra(const cut_polyhedron<T>& P);
+
 template<typename T, typename LS>
 void
 build_cut_polyhedron(cut_polyhedron<T>& P, const LS& ls, const cut_polyhedron_options& opt, size_t depth = 0)
@@ -2452,6 +2517,7 @@ build_cut_polyhedron(cut_polyhedron<T>& P, const LS& ls, const cut_polyhedron_op
     P.loop.clear();
     P.interface.clear();
     P.linear = false;
+    P.subdivided = false;
     P.cut_more_than_once = false;
 
     std::vector<point<T,3>> all;
@@ -2487,7 +2553,29 @@ build_cut_polyhedron(cut_polyhedron<T>& P, const LS& ls, const cut_polyhedron_op
     bool ok = true;
     for (size_t i = 0; i < P.faces.size() && ok; i++)
         if (P.faces[i].loc == location::ON_INTERFACE)
-            ok = make_cut_face(P.faces[i], locs[i], ls, edge_points, opt.refine_levels);
+            ok = make_cut_face(P.faces[i], locs[i], ls, edge_points, opt.refine_levels, opt.subdivide);
+    if (opt.subdivide) {
+        /* sub-tetrahedralization (subdivision_levels levels, interface plane
+         * in each final tetrahedron), computed once; the faces only keep
+         * their chords */
+        using point3 = point<T,3>;
+        P.linear = true;
+        P.subdivided = true;
+        for (auto& v : P.sub_tetrahedra)
+            v.clear();
+        P.sub_interface.clear();
+        P.sub_normals.clear();
+        for (auto& tet : polyhedron_tetrahedra(P))
+            subdivide_tetrahedron_simplices(tet, ls, opt.subdivision_levels,
+                [&](bool neg, const point3& a, const point3& b, const point3& c, const point3& d) {
+                    P.sub_tetrahedra[neg ? 0 : 1].push_back({a, b, c, d});
+                },
+                [&](const point3& a, const point3& b, const point3& c, const Eigen::Matrix<T,3,1>& n) {
+                    P.sub_interface.push_back({a, b, c});
+                    P.sub_normals.push_back(n);
+                });
+        return;
+    }
     if (ok && make_interface_patch(P, ls))
         return;
 
@@ -2654,6 +2742,15 @@ polyhedron_interface_quadrature(const cut_polyhedron<T>& P, const LS& ls, size_t
         }
         return;
     }
+    if (P.subdivided) {
+        for (size_t i = 0; i < P.sub_interface.size(); i++) {
+            const auto& tri = P.sub_interface[i];
+            size_t n0 = out.itf.size();
+            add_triangle_quadrature(out.itf, degree, tri[0], tri[1], tri[2]);
+            out.normals.insert(out.normals.end(), out.itf.size() - n0, P.sub_normals[i]);
+        }
+        return;
+    }
     cut_quadratures<T,3> q;
     if (P.linear || !patch_quadrature(P, ls, degree, q)) {
         cut_quadratures<T,3> s;
@@ -2742,6 +2839,12 @@ polyhedron_volume_quadrature(const cut_polyhedron<T>& P, const LS& ls, size_t de
         return;
     }
 
+    if (P.subdivided) {
+        for (auto& t : P.sub_tetrahedra[neg ? 0 : 1])
+            add_tetrahedron_quadrature_sym(out, degree, t);
+        return;
+    }
+
     cut_quadratures<T,3> itf;
     bool lifted = !P.linear && patch_quadrature(P, ls, std::max<size_t>(degree, 2), itf);
     if (!lifted) {
@@ -2784,6 +2887,11 @@ polyhedron_interface_samples(const cut_polyhedron<T>& P, const LS& ls, std::vect
         return;
     if (P.flat) {
         out.insert(out.end(), P.interface.begin(), P.interface.end());
+        return;
+    }
+    if (P.subdivided) {
+        for (auto& tri : P.sub_interface)
+            out.insert(out.end(), tri.begin(), tri.end());
         return;
     }
     if (P.linear) {

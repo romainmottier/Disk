@@ -32,6 +32,7 @@
 #include <cmath>
 #include <fstream>
 #include <functional>
+#include <cstdlib>
 #include <list>
 #include <map>
 #include <memory>
@@ -169,12 +170,21 @@ struct cut_geometry_options {
     // flat interface (boundary value correction): 2D: polyline of
     // 2^refine_levels chords (one chord if 0); 3D: chords in the faces and a
     // triangulation of their loop in the cells (vertices on the interface),
-    // see cutgeo::build_flat_cut_polyhedron
+    // see cutgeo::build_flat_cut_polyhedron, or, if refine_levels > 0, the
+    // sub-tetrahedralization of refine_levels levels (see subdivide)
     bool            flat = false;
+    // 3D sub-tetrahedralization: the cut cells are split into tetrahedra,
+    // refined subdivision_levels times near the interface (Bey), the
+    // interface being a plane polygon in each final tetrahedron; the cut
+    // faces keep the interface of "kind" (polyline: 2^refine_levels segments)
+    bool            subdivide = false;
 };
 
 /* Bounded cache of the quadratures of the cut cells and faces (the most
- * recently used are kept) */
+ * recently used are kept): at most "capacity" entries and "max_bytes" bytes
+ * (the latter only matters for the huge quadratures of the
+ * sub-tetrahedralization; default 8 GB, environment variable
+ * DISKPP_CUT_CACHE_GB) */
 template<typename T, size_t DIM>
 class cut_quadrature_cache {
 public:
@@ -190,9 +200,21 @@ private:
     std::map<key_type, std::pair<entry, typename list_type::iterator>> m_map;
     list_type   m_order;
     size_t      m_capacity;
+    size_t      m_max_bytes;
+    size_t      m_bytes = 0;
+
+    static size_t bytes(const entry& e) {
+        return e.qps.size() * sizeof(quadrature_point<T, DIM>) + e.normals.size() * sizeof(Eigen::Matrix<T, DIM, 1>);
+    }
+
+    static size_t default_max_bytes() {
+        const char* gb = std::getenv("DISKPP_CUT_CACHE_GB");
+        return size_t((gb ? std::atof(gb) : 8.0) * double(size_t(1) << 30));
+    }
 
 public:
-    explicit cut_quadrature_cache(size_t capacity = 1024) : m_capacity(capacity) {}
+    explicit cut_quadrature_cache(size_t capacity = 1024, size_t max_bytes = default_max_bytes())
+        : m_capacity(capacity), m_max_bytes(max_bytes) {}
 
     const entry*
     find(const key_type& k) {
@@ -205,17 +227,21 @@ public:
 
     const entry&
     insert(const key_type& k, entry&& e) {
-        while (m_map.size() >= m_capacity && !m_order.empty()) {
-            m_map.erase(m_order.back());
+        size_t b = bytes(e);
+        while ((m_map.size() >= m_capacity || m_bytes + b > m_max_bytes) && !m_order.empty()) {
+            auto it = m_map.find(m_order.back());
+            m_bytes -= bytes(it->second.first);
+            m_map.erase(it);
             m_order.pop_back();
         }
         m_order.push_front(k);
         auto& slot = m_map[k];
         slot = std::make_pair(std::move(e), m_order.begin());
+        m_bytes += b;
         return slot.first;
     }
 
-    void clear() { m_map.clear(); m_order.clear(); }
+    void clear() { m_map.clear(); m_order.clear(); m_bytes = 0; }
 };
 
 /* A mesh of diskpp cut by the zero level set of a function */
@@ -809,6 +835,7 @@ polyhedron_options(const Mesh& msh)
     opt.refine_levels = msh.geometry.refine_levels;
     opt.subdivision_levels = msh.geometry.subdivision_levels;
     opt.flat = msh.geometry.flat;
+    opt.subdivide = msh.geometry.subdivide;
     return opt;
 }
 
@@ -1642,6 +1669,12 @@ make_cut_mesh(Mesh& msh, std::shared_ptr<const typename Mesh::level_set_type> ls
             msh.geometry.kind = interface_kind::implicit;
         if (geometry.flat)
             msh.geometry.kind = interface_kind::polyline;
+        if (Mesh::dimension == 3 && geometry.flat && geometry.refine_levels > 0) {
+            /* refined flat interface: sub-tetrahedralization */
+            msh.geometry.flat = false;
+            msh.geometry.subdivide = true;
+            msh.geometry.subdivision_levels = geometry.refine_levels;
+        }
         msh.quadrature_cache.clear();
         try {
             detect_node_position(msh);
