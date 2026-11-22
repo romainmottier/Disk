@@ -128,6 +128,14 @@ struct cut_polyhedron {
     bool                    flat = false;
     std::vector<std::array<point<T,3>, 3>> flat_interface;
 
+    // sub-tetrahedralization (cut_polyhedron_options::subdivide), computed
+    // once: tetrahedra of the negative and positive parts, triangles of the
+    // interface and their normals (from the negative to the positive side)
+    bool                    subdivided = false;
+    std::array<std::vector<std::array<point<T,3>, 4>>, 2> sub_tetrahedra;
+    std::vector<std::array<point<T,3>, 3>> sub_interface;
+    std::vector<Eigen::Matrix<T,3,1>>      sub_normals;
+
     std::vector<cut_polyhedron<T>> children;
 };
 
