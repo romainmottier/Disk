@@ -630,6 +630,13 @@ matrice stockee, dans l'esprit d'un schema explicite) :
       Remarque 5.1 (memoire de MLTS a condensation exacte, (2E), 3 pas) : ~/Github/Diskpp/lts_work/remark_exact/mem
         (jobs_mem.txt, binaire pardiso/wave_propagation_p2) : 10.9 MB (a), 19.6 MB (b), soit 2.3 et 3.5 fois ERK(4)
         (4.68 et 5.56 MB, pardiso/out_mem/cost/o2_*_erk_n).
+  - 2026-12-01 : tfus_signals regeneree avec l'axe d'energie de 0.5 a 1.005, choix de l'utilisateur du 17/11 (les trois
+    courbes ajustees ne doivent pas se distinguer), que la quatrieme relecture avait remplace par 0.92. Commande (env_py,
+    depuis ~/Github/Diskpp/lts_work/head_fine) :
+        make_tfus.py runs_view_g <figures> --signals-row --energy-ymin 0.5 --fine-timing --memory mem_view_g
+          --fine-meshes meshes_g --signals-xmin 36 --paper-labels   (fonction signals())
+    Avant le changement, la meme commande avec --energy-ymin 0.92 redonnait la figure de l'article au pixel pres.
+    Ancienne version : ~/Github/Diskpp/lts_work/figs_notation/paper_backup_before_energy05_2026-12-01.
 
 SECTION 5.4 : MODELE DE TETE FIN (2026-11-16 a 18), scripts dans head_fine/
   Les calculs de l'article ont ete faits dans ~/Github/Diskpp/lts_work/head_fine ; head_fine/ en est la copie des
