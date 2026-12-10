@@ -668,3 +668,22 @@ SECTION 5.4 : MODELE DE TETE FIN (2026-11-16 a 18), scripts dans head_fine/
     facteurs nnz(L + U) = 1.01e9 (4.8e8 sur fit2g) ; memoire algebrique 41.05 Gio (MLTS : 18.59 Gio, operateur 16.32
     Gio) ; temps ramene a 80 us, meilleur des trois, factorisation comptee une fois : LI 116.1 min, MLTS 823.1 min
     (4944 s x 1778/178), sur six threads. LI est 7.1 fois plus rapide que MLTS, avec 2.2 fois sa memoire.
+  - 2026-12-09 : make_tfus.py --focus-names (desactivee par defaut, avec --focus-row) : titres de tfus_focus reduits
+    aux noms des configurations (water, intact skull, skull and plate). Les valeurs au pic focal et au foyer geometrique
+    sont dans le texte de l'article, et les valeurs au foyer geometrique sont ecrites dans tfus_focus.txt (water -0.18,
+    intact skull -5.01, skull and plate -7.12 dB). Sans l'option, figure et tfus_focus.txt identiques au pixel pres a
+    ceux du 19/11. Depuis ~/Github/Diskpp/lts_work/head_fine, env_py, fonction focus() seule :
+      focus : --focus-row --fine-meshes meshes_g --paper-labels --focus-names
+  - 2026-12-10 : section 5.4 restructuree (plus d'escalier ni d'energie dans l'article ; deux maillages a cellules
+    decoupees, quadtree et Voronoi, compares par le signal au foyer geometrique ; ancienne Fig. tfus-poly retiree).
+    Deux options de make_tfus.py, desactivees par defaut :
+      --two-zooms (avec --mesh-zooms) : tfus_model_steps avec les deux maillages a cellules decoupees seulement,
+        panneaux aux tailles de l'ancienne mise en page a deux zooms ;
+      --signals-mesh (avec --signals-row) : panneau droit de tfus_signals = pression au foyer geometrique calculee par
+        MLTS sur le quadtree (fit/plate_mlts_w) et sur le Voronoi (vor/plate_mlts), au lieu de l'energie discrete.
+        Ecarts : pic 0.050 %, signaux au plus 0.92 % du pic (meme valeur contre LI sur le quadtree).
+    Sans ces options, les deux figures sont identiques au pixel pres a celles d'avant. Depuis
+    ~/Github/Diskpp/lts_work/head_fine, env_py, une fonction a la fois :
+      model_steps : --mesh-zooms --fine-meshes meshes_g --paper-labels --two-zooms
+      signals : --signals-row --energy-ymin 0.5 --fine-timing --memory mem_view_g --fine-meshes meshes_g
+        --signals-xmin 36 --paper-labels --signals-mesh

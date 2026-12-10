@@ -60,8 +60,19 @@ FINE_TIMING = "--fine-timing" in ARGS
 # panels); in tfus_polytopal, "pressure at the geometric focus" and slightly smaller fonts in the right panel; in
 # tfus_snapshots, "mean pressure" for -tr(sigma)/2 instead of "mean stress"
 PAPER_LABELS = "--paper-labels" in ARGS
+# --focus-names (2026-12-09, off by default): with --focus-row, the panel titles of tfus_focus are only the names of the
+# configurations (the values at the focal peak and at the geometric focus are given in the text of the preprint); the
+# values at the geometric focus are then written into tfus_focus.txt
+FOCUS_NAMES = "--focus-names" in ARGS
+# --two-zooms (2026-12-10, off by default): with --mesh-zooms, tfus_model_steps.pdf shows only the two meshes with split
+# cells (quadtree and Voronoi), without the staircase, with the panel sizes of the default two-zoom layout
+TWO_ZOOMS = "--two-zooms" in ARGS
+# --signals-mesh (2026-12-10, off by default): with --signals-row, the right panel of tfus_signals.pdf is the pressure at
+# the geometric focus computed by MLTS on the quadtree mesh and on the Voronoi mesh, instead of the discrete energy
+SIGNALS_MESH = "--signals-mesh" in ARGS
 ARGS = [a for a in ARGS if a not in ("--short", "--three-snapshots", "--skull-strip", "--focus-row", "--signals-row",
-                                     "--mesh-zooms", "--fine-timing", "--paper-labels")]
+                                     "--mesh-zooms", "--fine-timing", "--paper-labels", "--focus-names", "--two-zooms",
+                                     "--signals-mesh")]
 # --paper-labels: upright micro sign (U+00B5) in the unit, as \textmu in the preprint (2026-11-19, was $\mu$, italic)
 T_LABEL = "$t$ [µs]" if PAPER_LABELS else r"$t$ ($\mu$s)"
 
@@ -368,6 +379,9 @@ def model_steps():
         Hf, hgt = 1.95, 0.78
         names = (("head_s80_hf_plate.txt", "staircase"), ("head_s80_fit_plate.txt", "quadtree, split cells"),
                  ("head_s80_vor_plate.txt", "Voronoi, split cells"))
+        if TWO_ZOOMS:                 # (2026-12-10) without the staircase, panels as in the default two-zoom layout
+            Hf, hgt = 2.45, 0.86
+            names = names[1:]
     else:
         x0, x1, y0, y1 = ZOOM
         Hf, hgt = 2.45, 0.86
@@ -677,8 +691,12 @@ def focus():
             f = os.path.join(run(r), "c_focus.csv")
             tgt = np.max(np.abs(csv(f)[:, 1])) / ref if os.path.exists(f) else float("nan")
             db, db_t = 20 * math.log10(stats[r]['peak']), 20 * math.log10(tgt)
-            row_axes[j].set_title(f"{lab}\nmax {minus(f'{db:+.1f}')}{DB}, "
-                                  f"target {minus(f'{db_t:+.1f}')}{DB}", fontsize=7, pad=2, linespacing=1.3)
+            stats[r]["target"] = tgt
+            if FOCUS_NAMES:
+                row_axes[j].set_title(lab, fontsize=7, pad=2)
+            else:
+                row_axes[j].set_title(f"{lab}\nmax {minus(f'{db:+.1f}')}{DB}, "
+                                      f"target {minus(f'{db_t:+.1f}')}{DB}", fontsize=7, pad=2, linespacing=1.3)
         cax = fig.add_axes([(x0 + 3 * s + 2 * g + 0.06) / W, y0 / H, 0.09 / W, s / H])
         cb = fig.colorbar(im, cax=cax)
         cb.set_label("peak pressure [dB]" if PAPER_LABELS else "peak pressure (dB)", fontsize=6.5, labelpad=2)
@@ -693,6 +711,9 @@ def focus():
             fo.write(f"{lab}: peak in the brain {st['peak']:.3f} ({20 * math.log10(st['peak']):+.2f} dB) at ({st['x']:.2f}, "
                      f"{st['y']:.2f}), shift {st['shift']:.2f} mm (axial {st['axial']:+.2f}, lateral {st['lateral']:+.2f}), "
                      f"-3 dB area {st['area']:.1f} mm^2\n")
+        if FOCUS_ROW and FOCUS_NAMES:
+            fo.write("peak at the geometric focus (sensor focus), re the focal peak in water: " + ", ".join(
+                f"{lab} {20 * math.log10(stats[r]['target']):+.2f} dB" for r, lab in runs) + "\n")
     print(open(os.path.join(OUT, "tfus_focus.txt")).read())
 
 
@@ -758,7 +779,7 @@ def energy(d):
 def signals_row():
     """tfus_signals.pdf with --signals-row (2026-11-16): accuracy check with the plate (LI at dt and dt/2, MLTS) and
     discrete energy; the costs are in Table tfus-cost, the focal peaks in Fig. tfus-focus."""
-    fig, axs = plt.subplots(1, 2, figsize=(6.3, 2.0))
+    fig, axs = plt.subplots(1, 2, figsize=(6.3, 2.0), sharey=SIGNALS_MESH)
     ax = axs[0]
     mlts_run = "plate_mlts_w" if os.path.isdir(run("plate_mlts_w")) else "plate_mlts"
     for r, lab, c, ls in (("plate_li", r"LI, $\Delta t$", SCH["li"][1], "-"), ("plate_li_dt2", r"LI, $\Delta t/2$", "#90cdf4", "--"),
@@ -772,6 +793,19 @@ def signals_row():
     if not PAPER_LABELS:
         ax.set_title("skull and plate", fontsize=7, pad=2)
     ax = axs[1]
+    if SIGNALS_MESH:
+        # (2026-12-10) the same signal computed by MLTS on the two meshes with split cells: quadtree (solid, color of
+        # MLTS) and Voronoi (dashed, lighter, as LI at dt/2 in the left panel)
+        for d, lab, c, ls in ((run(mlts_run), "quadtree", SCH["mlts"][1], "-"),
+                              (first_run("vor", "plate_mlts"), "Voronoi", "#fc8181", "--")):
+            f = os.path.join(d, "c_focus.csv")
+            if os.path.exists(f):
+                A = csv(f); ax.plot(A[:, 0], A[:, 1], ls, color=c, lw=0.8, label=lab)
+        ax.set_xlabel(T_LABEL, labelpad=1); ax.set_xlim(SIGNALS_XMIN, 56); ax.grid(True, **GRID)
+        ax.legend(loc="upper right", frameon=False, fontsize=5.5)
+        fig.tight_layout(pad=0.2, w_pad=1.5)
+        save(fig, "tfus_signals.pdf")
+        return
     # --paper-labels (2026-11-19): configurations in colors outside the scheme colors (MLTS red, LI blue in the paper)
     c_water, c_plate = ("#4a4a4a", "#805ad5") if PAPER_LABELS else ("#2b6cb0", "#b7202e")
     for r, kind, lab, c, ls in (("water_li", "fit", "water", c_water, "-"), ("intact_li", "fit", "intact, fitted", "#2f855a", "-"),
