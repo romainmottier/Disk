@@ -673,6 +673,16 @@ run_level_ext(const simulation_options& opts, std::shared_ptr<level_set<typename
      * values on the boundary */
     ext_builder<cut_mesh_type> B(msh, prob, k, mopt, qd, bopt, eta_N);
     const size_t cbs = B.cbs, fbs = B.fbs;
+    /* BVC_ENERGY0=1: also the energy error a_h^0(e, e) of the uncorrected
+     * form (no Taylor expansion, no correction gamma_T), which is symmetric
+     * and coercive (off by default) */
+    std::unique_ptr<ext_builder<cut_mesh_type>> B0;
+    if (const char* env0 = std::getenv("BVC_ENERGY0"); env0 && std::atoi(env0) != 0) {
+        method_options mopt0 = mopt;
+        mopt0.m = 0;
+        mopt0.gamma = false;
+        B0 = std::make_unique<ext_builder<cut_mesh_type>>(msh, prob, k, mopt0, qd, bopt, eta_N);
+    }
     std::vector<std::array<bool,2>> used(nf, {false, false});
     for (auto& cl : msh) {
         bool cut = disk::is_cut(msh, cl);
@@ -731,6 +741,21 @@ run_level_ext(const simulation_options& opts, std::shared_ptr<level_set<typename
             }
             if (disk::is_cut(msh, msh[c]))
                 E.push_back(B.interface_element(c));
+        }
+        return E;
+    };
+    /* the local contributions of a cluster for a_h^0 (BVC_ENERGY0) */
+    auto cluster_elements0 = [&](const std::vector<size_t>& cells) {
+        std::vector<element> E;
+        for (auto c : cells) {
+            for (size_t s = 0; s < 2; s++) {
+                if (ok_of[c][s] >= 0)
+                    E.push_back(B0->ok_element(P_OK[ok_of[c][s]]));
+                if (ko_of[c][s] >= 0)
+                    E.push_back(B0->ko_element(P_KO[ko_of[c][s]]));
+            }
+            if (disk::is_cut(msh, msh[c]))
+                E.push_back(B0->interface_element(c));
         }
         return E;
     };
@@ -868,6 +893,8 @@ run_level_ext(const simulation_options& opts, std::shared_ptr<level_set<typename
      * ill-cut subcells), energy error a_h(e, e), e = uhat_h - Ihat_h u */
     tc.tic();
     T e0 = 0, e1 = 0, x0 = 0, x1 = 0, en = 0;
+    T e1k = 0;    // H1 error weighted by kappa
+    T en_0 = 0;   // a_h^0(e, e) (BVC_ENERGY0)
     for (auto& cells : clusters) {
         B.clear();
         auto E = cluster_elements(cells);
@@ -920,6 +947,31 @@ run_level_ext(const simulation_options& opts, std::shared_ptr<level_set<typename
                 el(a) = err(cs.maps[j][a]);
             en += el.dot(E[j].A * el);
         }
+        if (B0) {
+            /* a_h^0(e, e): elements of the uncorrected form, whose unknowns
+             * are among those of the cluster */
+            B0->clear();
+            auto E0 = cluster_elements0(cells);
+            auto cs0 = build_system(E0);
+            size_t ncd0 = cs0.cells.size()*cbs;
+            auto pos = [](const std::vector<std::array<size_t,2>>& v, const std::array<size_t,2>& x) {
+                size_t i = std::find(v.begin(), v.end(), x) - v.begin();
+                if (i == v.size())
+                    throw std::logic_error("bvc::run_level_ext: unknown of a_h^0 missing in the cluster");
+                return i;
+            };
+            Vec<T> err0(ncd0 + cs0.faces.size()*fbs);
+            for (size_t i = 0; i < cs0.cells.size(); i++)
+                err0.segment(i*cbs, cbs) = err.segment(pos(cs.cells, cs0.cells[i])*cbs, cbs);
+            for (size_t i = 0; i < cs0.faces.size(); i++)
+                err0.segment(ncd0 + i*fbs, fbs) = err.segment(ncd + pos(cs.faces, cs0.faces[i])*fbs, fbs);
+            for (size_t j = 0; j < E0.size(); j++) {
+                Vec<T> el(E0[j].size());
+                for (size_t a = 0; a < E0[j].size(); a++)
+                    el(a) = err0(cs0.maps[j][a]);
+                en_0 += el.dot(E0[j].A * el);
+            }
+        }
 
         /* errors */
         for (size_t i = 0; i < cs.cells.size(); i++) {
@@ -927,6 +979,7 @@ run_level_ext(const simulation_options& opts, std::shared_ptr<level_set<typename
             Vec<T> v = cval.segment(i*cbs, cbs);
             auto ow = B.errors(c, c, s, v);
             e1 += ow.first;
+            e1k += prob.kappa[s] * ow.first;
             e0 += ow.second;
             if (ok_of[c][s] >= 0) {
                 x1 += ow.first;
@@ -945,11 +998,17 @@ run_level_ext(const simulation_options& opts, std::shared_ptr<level_set<typename
     }
     res.t_err = tc.toc();
     res.H1 = std::sqrt(e1);
+    res.H1k = std::sqrt(e1k);
     res.L2 = std::sqrt(e0);
     res.H1_ext = std::sqrt(x1);
     res.L2_ext = std::sqrt(x0);
     res.en2 = en;
     res.EN = std::sqrt(std::max(en, T(0)));
+    if (B0) {
+        res.has_en0 = true;
+        res.en02 = en_0;
+        res.EN0 = std::sqrt(std::max(en_0, T(0)));
+    }
     return res;
 }
 

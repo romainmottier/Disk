@@ -5,7 +5,7 @@ extension) in 2D and 3D.
 
     python3 run_bvc_paper.py <path/to/unfitted_HHO> <outdir> [--run] [--plot]
                              [--paper DIR] [--mem GB] [--threads N]
-                             [--only group,...] [--list]
+                             [--only group,...] [--list] [--mesh-title-size PT]
 
 --run runs the experiments (finished runs are skipped when restarted):
 first all the groups but "efficiency" within the memory and thread budgets,
@@ -26,6 +26,8 @@ Groups:
   stab         weight of the stabilization s°
   conv3d       sphere (kappa_2/kappa_1 = 1e4) and 3D flower (discontinuous
                solution), hexahedra and tetrahedra, k = 0..3
+  conv2d59     the flowers of conv2d and conv3d with the jumps (59) instead of
+  conv3d59     the discontinuous solution (figures with --flower59)
   geometries   other interfaces (ellipse/ellipsoid, rounded square/cube,
                annulus/torus) with the jumps (59), local refinement -x
   projection   (only with --only projection) sub-tetrahedralization on coarse
@@ -97,6 +99,7 @@ def jobs():
         add('verif', f'verif_mesh_{name}', f'{a} -x0 -N16 -K1 -k1 -l0 -f1 {BVC}')
     for name, a in [('sphere', '-i0 -t0 -m4 -N8'), ('flower', '-i7 -t1 -N8')]:
         add('verif', f'verif_mesh3d_{name}', f'-p2 -M3 -x0 {a} -K1 -k1 -l0 -f1 {BVC}')
+        add('verif', f'verif_mesh3d_{name}_p3', f'-p3 -M3 -x0 {a} -K1 -k1 -l0 -f1 {BVC}')
     # thumbnails of the interfaces (flat interface of fine meshes)
     for i in [0, 7, 4, 5, 6]:
         t = '-t0 -m4' if i == 0 else ('-t1' if i == 7 else '-t4')
@@ -151,6 +154,23 @@ def jobs():
                     f'-p{p} -M4 -x0 {S} -N20 -K{k} -k{k} -l0 -v full {BVC}', mem3d(4, k, 20, p))
                 add('conv3d', f'conv3d_flower_M4_p{p}_full_k{k}_N24',
                     f'-p{p} -M4 -x0 {Fl} -N24 -K{k} -k{k} -l0 -v full {BVC}', mem3d(4, k, 24, p))
+
+    # flowers with the jumps (59) instead of the discontinuous solution: same meshes and
+    # settings as the flowers of conv2d and conv3d (figures with --flower59)
+    F59, Fl59 = F.replace('-t1', '-t4'), Fl.replace('-t1', '-t4')
+    for p in [2, 3]:
+        add('conv2d59', f'conv2d_flower59_p{p}', f'-p{p} {F59} {BVC}')
+        for k in range(4):
+            for M, N0, L in [(3, 8, 1 if k == 3 else 2), (3, 6, 2),
+                             (4, 8, 2 if k <= 1 else 1), (4, 6, 2 if k <= 1 else 1)]:
+                add('conv3d59', f'conv3d_flower59_M{M}_p{p}_full_k{k}_N{N0}',
+                    f'-p{p} -M{M} -x0 {Fl59} -N{N0} -K{k} -k{k} -l{L} -v full {BVC}', mem3d(M, k, N0 * 2**L, p))
+            if k == 3:
+                add('conv3d59', f'conv3d_flower59_M3_p{p}_full_k3_N32',
+                    f'-p{p} -M3 -x0 {Fl59} -N32 -K3 -k3 -l0 -v full {BVC}', mem3d(3, 3, 32, p))
+            if k >= 2:
+                add('conv3d59', f'conv3d_flower59_M4_p{p}_full_k{k}_N24',
+                    f'-p{p} -M4 -x0 {Fl59} -N24 -K{k} -k{k} -l0 -v full {BVC}', mem3d(4, k, 24, p))
 
     # other interfaces, jumps (59), local refinement of the cells not cut once:
     # 2D N = 16 ... 256, 3D N = 8, 12, 16, 24, 32
@@ -548,10 +568,196 @@ def render_cut_cell(ax, cells_file, tri_file, cell=None, azim=None, elev=28.0):
     return cell
 
 
+CELL_GRAY = (0xcf / 255, 0xcf / 255, 0xcf / 255)   # agglomerated cells (as in meshes2d)
+CELL_BLUE = (0xa9 / 255, 0xc6 / 255, 0xe8 / 255)   # small cut in Omega_1 (as in meshes2d)
+CELL_RED = (0xf2 / 255, 0xb5 / 255, 0xb0 / 255)    # small cut in Omega_2 (as in meshes2d)
+
+
+def read_cut_cells(cells_file):
+    """the cells of cells_l*.txt, with their stabilizing cell and agglomeration group"""
+    import numpy as np
+    cells = {}
+    for line in open(cells_file):
+        t = line.split()
+        if t[0] == 'cell':
+            cells[int(t[1])] = dict(lo=np.array(list(map(float, t[2:5]))), hi=np.array(list(map(float, t[5:8]))),
+                                    loc=int(t[8]), cut=int(t[9]), stab=int(t[10]), group=int(t[11]))
+    return cells
+
+
+def render_cut_mesh_stab(ax, cells_file, tri_file, extension, azim=-60.0, elev=28.0, background=True):
+    """3D counterpart of a panel of meshes2d, zoomed on the interface: the flat
+    interface Gamma_h colored by the status of its cell (agglomerated: gray, small
+    cut in Omega_1: blue, in Omega_2: red, other: white); with the polynomial
+    extension, arrows from the center of each ill-cut cell to the center of its
+    stabilizing cell; with background, the background mesh on the back walls of
+    the domain, as in render_cut_mesh (left out of the returned points: the
+    panel frame clips it). Returns the view and the drawn points (to frame the
+    panels)"""
+    import numpy as np
+    V = OrthoView(azim, elev)
+    cells = read_cut_cells(cells_file)
+    tris = np.loadtxt(tri_file)
+    pts = [tris[:, 0:3], tris[:, 3:6], tris[:, 6:9]]
+    if background:
+        lo = np.min([c['lo'] for c in cells.values()], axis=0)
+        hi = np.max([c['hi'] for c in cells.values()], axis=0)
+        c0 = next(iter(cells.values()))
+        h = c0['hi'] - c0['lo']
+        for axis in range(3):
+            for side in (0, 1):
+                normal = np.zeros(3)
+                normal[axis] = 1.0 if side else -1.0
+                if normal @ V.d >= 0:
+                    continue
+                o1, o2 = [a for a in range(3) if a != axis]
+                for i in range(int(round((hi[o1] - lo[o1]) / h[o1]))):
+                    for j in range(int(round((hi[o2] - lo[o2]) / h[o2]))):
+                        P = []
+                        for (a_, b_) in [(i, j), (i + 1, j), (i + 1, j + 1), (i, j + 1)]:
+                            x = np.zeros(3)
+                            x[axis] = hi[axis] if side else lo[axis]
+                            x[o1], x[o2] = lo[o1] + a_ * h[o1], lo[o2] + b_ * h[o2]
+                            P.append(x)
+                        # darker and thicker than in render_cut_mesh: this figure is reduced more
+                        V.polygon(P, (0.965, 0.965, 0.965), edge='#a0a0a0', lw=0.5, flat=True, bias=-10)
+    for row in tris:
+        c = cells[int(row[9])]
+        if extension:
+            col = CELL_BLUE if c['cut'] == 1 else (CELL_RED if c['cut'] == 2 else (1.0, 1.0, 1.0))
+        else:
+            col = CELL_GRAY if c['group'] >= 0 else (1.0, 1.0, 1.0)
+        V.polygon(row[:9].reshape(3, 3), col, edge='#7a7a7a', lw=0.15, ambient=0.86)
+    if extension:
+        for c in cells.values():
+            if c['stab'] < 0:
+                continue
+            s = cells[c['stab']]
+            p, q = 0.5 * (c['lo'] + c['hi']), 0.5 * (s['lo'] + s['hi'])
+            h = np.linalg.norm(q - p)
+            u = (q - p) / h
+            w = np.cross(u, V.d)
+            w /= max(np.linalg.norm(w), 1e-12)
+            V.segment(p, q, RED, 1.3, subdiv=6, bias=1e-3)
+            for sgn in (1, -1):
+                V.segment(q, q - 0.26 * h * u + sgn * 0.13 * h * w, RED, 1.3, subdiv=2, bias=1e-3)
+            pts.append(np.array([p, q]))
+    V.draw(ax)
+    return V, np.concatenate(pts)
+
+
+def plot_meshes2d(outdir, figdir, title_size=None):
+    """cut meshes in 2D (N = 16): circle and flower with cell agglomeration (-p2)
+    and polynomial extension (-p3); title_size: font size (pt) of the panel
+    titles, None: axes.titlesize of paper_style (17.6: 7.5 pt once the figure
+    is scaled to a text width of 5.125 in)"""
+    import matplotlib
+    matplotlib.use('Agg')
+    import matplotlib.pyplot as plt
+    paper_style(plt)
+    tkw = {} if title_size is None else dict(fontsize=title_size)
+    fig, axs = plt.subplots(1, 4, figsize=(12, 3.3))
+    for ax, (d, title) in zip(axs, [('verif_mesh_circle_p2', 'circle, agglomeration'),
+                                    ('verif_mesh_circle_p3', 'circle, extension'),
+                                    ('verif_mesh_flower_p2', 'flower, agglomeration'),
+                                    ('verif_mesh_flower_p3', 'flower, extension')]):
+        f = os.path.join(outdir, d, 'cells_l0.txt')
+        if not os.path.exists(f):
+            continue
+        cells, itf = {}, []
+        for line in open(f):
+            t = line.split()
+            if t[0] == 'cell':
+                cells[int(t[1])] = dict(box=list(map(float, t[2:6])), loc=int(t[6]), cut=int(t[7]),
+                                        stab=int(t[8]), group=int(t[9]))
+            elif t[0] == 'interface':
+                pts = list(map(float, t[2:]))
+                itf.append((pts[0::2], pts[1::2]))
+        for c in cells.values():
+            x0, y0, x1, y1 = c['box']
+            fc = '#ffffff'
+            if c['group'] >= 0:
+                fc = '#cfcfcf'
+            elif c['cut'] == 1:
+                fc = '#a9c6e8'
+            elif c['cut'] == 2:
+                fc = '#f2b5b0'
+            ax.add_patch(plt.Rectangle((x0, y0), x1 - x0, y1 - y0, facecolor=fc, edgecolor='#8c8c8c', linewidth=0.4))
+        for xs, ys in itf:
+            ax.plot(xs, ys, color='black', linewidth=1.0)
+        for i, c in cells.items():
+            if c['stab'] >= 0 and 'extension' in title:
+                a, b = cells[i]['box'], cells[c['stab']]['box']
+                ax.annotate('', xy=((b[0] + b[2]) / 2, (b[1] + b[3]) / 2), xytext=((a[0] + a[2]) / 2, (a[1] + a[3]) / 2),
+                            arrowprops=dict(arrowstyle='->', color=RED, lw=0.8))
+        ax.set_xlim(0, 1)
+        ax.set_ylim(0, 1)
+        ax.set_aspect('equal')
+        ax.set_title(title, **tkw)
+        ax.set_xticks([])
+        ax.set_yticks([])
+        ax.grid(False)
+        if title_size is not None:
+            ax.set_anchor('S')   # square panel at the bottom of its slot: room for the title
+    log_minor_labels(fig)
+    fig.tight_layout()
+    fig.savefig(os.path.join(figdir, 'meshes2d.pdf'))
+    fig.savefig(os.path.join(figdir, 'meshes2d.png'), dpi=150)
+    plt.close(fig)
+
+
+def plot_meshes3d_stab(outdir, figdir, title_size=None, background=True):
+    """3D counterpart of meshes2d (hexahedra, N = 8): sphere and 3D flower with
+    cell agglomeration (-p2) and polynomial extension (-p3); same scale in the
+    four panels; title_size: as in plot_meshes2d; background: background mesh on
+    the back walls, clipped by a frame as in meshes2d (False: interface and
+    arrows only, no frame)"""
+    import matplotlib
+    matplotlib.use('Agg')
+    import matplotlib.pyplot as plt
+    paper_style(plt)
+    tkw = {} if title_size is None else dict(fontsize=title_size)
+    fig, axs = plt.subplots(1, 4, figsize=(12, 3.3))
+    frames = []
+    for ax, (d, title, ext, el) in zip(axs, [('verif_mesh3d_sphere', 'sphere, agglomeration', False, 28),
+                                            ('verif_mesh3d_sphere_p3', 'sphere, extension', True, 28),
+                                            ('verif_mesh3d_flower', '3D flower, agglomeration', False, 40),
+                                            ('verif_mesh3d_flower_p3', '3D flower, extension', True, 40)]):
+        cf, tf = os.path.join(outdir, d, 'cells_l0.txt'), os.path.join(outdir, d, 'flat_interface_l0.txt')
+        if os.path.exists(cf) and os.path.exists(tf):
+            V, X = render_cut_mesh_stab(ax, cf, tf, ext, elev=el, background=background)
+            xy, _ = V.proj(X)
+            frames.append((ax, xy.min(axis=0), xy.max(axis=0)))
+            if background:
+                ax.set_axis_on()
+                ax.set_xticks([])
+                ax.set_yticks([])
+                ax.grid(False)
+        else:
+            ax.set_axis_off()
+        ax.set_title(title, **tkw)
+        if title_size is not None:
+            ax.set_anchor('S')   # as in plot_meshes2d
+    if frames:
+        span = (1.08 if background else 1.04) * max(max(b - a) for _, a, b in frames)
+        for ax, a, b in frames:
+            c = 0.5 * (a + b)
+            ax.set_xlim(c[0] - span / 2, c[0] + span / 2)
+            ax.set_ylim(c[1] - span / 2, c[1] + span / 2)
+    if background:
+        fig.tight_layout()   # as meshes2d: the frames of the two figures line up
+    else:
+        fig.tight_layout(pad=0.3, w_pad=0.6)
+    fig.savefig(os.path.join(figdir, 'meshes3d_stab.pdf'))
+    fig.savefig(os.path.join(figdir, 'meshes3d_stab.png'), dpi=150)
+    plt.close(fig)
+
+
 # figures of the paper, in the order of the paper
 PAPER_FIGURES = ['interface_circle', 'interface_flower', 'interface_ellipse', 'interface_rounded',
-                 'interface_annulus', 'meshes2d', 'meshes3d', 'validation2d', 'weight', 'extension2d', 'conv3d_hex',
-                 'conv3d_tet', 'contrast', 'geometries', 'efficiency', 'efficiency_times']
+                 'interface_annulus', 'meshes2d', 'meshes3d', 'meshes3d_stab', 'validation2d', 'weight',
+                 'extension2d', 'conv3d_hex', 'conv3d_tet', 'contrast', 'geometries', 'efficiency',
+                 'efficiency_times']
 
 
 def energy_norm_contrast(dim, kap2, R=1.0 / 3.0, kap1=1.0):
@@ -572,7 +778,65 @@ def energy_norm_contrast(dim, kap2, R=1.0 / 3.0, kap1=1.0):
     return math.sqrt(ball / kap1 + (box - ball) / kap2)
 
 
-def plot(outdir):
+def ratio_text(q):
+    """H1 error of a bar divided by that of BVC, written above the bars of efficiency_times (--times-ratio)"""
+    if q < 9.95:
+        return rf'$\times{q:.1f}$'
+    if q < 999.5:
+        return rf'$\times{q:.0f}$'
+    e = math.floor(math.log10(q))
+    m = round(q / 10**e)
+    if m == 10:
+        m, e = 1, e + 1
+    return rf'$\times{m}{{\cdot}}10^{{{e}}}$'
+
+
+def energy0_last(path, k):
+    """energy error of the uncorrected form a_h^0 on the last level of degree k in a
+    solution_error_file.txt (runs with BVC_ENERGY0=1), None if absent"""
+    if not os.path.exists(path):
+        return None
+    val = None
+    for blk in open(path).read().split('Polynomial degree k')[1:]:
+        if int(re.search(r':\s*(\d+)', blk).group(1)) != k:
+            continue
+        for x in re.findall(r'Energy error with the uncorrected form = (\S+)', blk):
+            val = float(x)
+    return val
+
+
+def weighted_h1_last(path, k):
+    """H1 error weighted by kappa, ||kappa^{1/2} grad(u - u_h)|| broken over the subcells, on the
+    last level of degree k in a solution_error_file.txt, None if absent"""
+    if not os.path.exists(path):
+        return None
+    val = None
+    for blk in open(path).read().split('Polynomial degree k')[1:]:
+        if int(re.search(r':\s*(\d+)', blk).group(1)) != k:
+            continue
+        for x in re.findall(r'Kappa-weighted H1-norm error = (\S+)', blk):
+            val = float(x)
+    return val
+
+
+def weighted_h1_levels(path):
+    """{k: [(h, kappa-weighted H1 error), ...]} of all the levels of a solution_error_file.txt"""
+    out = {}
+    if not os.path.exists(path):
+        return out
+    for blk in open(path).read().split('Polynomial degree k')[1:]:
+        k = int(re.search(r':\s*(\d+)', blk).group(1))
+        for lv in blk.split('Space refinment level')[1:]:
+            h = re.search(r'Characteristic h size = (\S+)', lv)
+            w = re.search(r'Kappa-weighted H1-norm error = (\S+)', lv)
+            if h and w:
+                out.setdefault(k, []).append((float(h.group(1)), float(w.group(1))))
+    return out
+
+
+def plot(outdir, mesh_title_size=None, flower59=False, no_curved=False, times_same_y=False, times_errors=False,
+         times_ratio=False, contrast_energy0=None, contrast_weighted=None, conv_weighted=None,
+         plain_labels=False):
     import numpy as np
     import matplotlib
     matplotlib.use('Agg')
@@ -581,6 +845,9 @@ def plot(outdir):
     import plot_bvc_results as P
     import compare_bvc_speed as CS
     paper_style(plt)
+    if plain_labels:
+        # axes "H^1 error" and "L^2 error" instead of |u - u_h|_{H^1} and ||u - u_h||_{L^2}
+        QLAB.update(H1=r'$H^1$ error', L2=r'$L^2$ error')
 
     figs = os.path.join(outdir, 'paper', 'figures')          # paper
     rfigs = os.path.join(outdir, 'paper', 'report_figures')  # report (validation details)
@@ -597,6 +864,31 @@ def plot(outdir):
             if re.match(rf'{prefix}_k{k}_N\d+$', n):
                 rows += T(n).get((k, var), [])
         uniq = {r['N']: r for r in rows if fam is None or family(r['N']) == fam}
+        return sorted(uniq.values(), key=lambda r: -r['h'])
+
+    # --conv-weighted: rows of the runs in conv_weighted, with H1 := ||kappa^{1/2} grad(u - u_h)||
+    # (line "Kappa-weighted H1-norm error" of the level of same h); usual H1 axis label
+
+    def TW(name):
+        tab = P.parse_table(os.path.join(conv_weighted, name, 'bvc_convergence.txt'))
+        w = weighted_h1_levels(os.path.join(conv_weighted, name, 'solution_error_file.txt'))
+        out = {}
+        for (k, var), rows in tab.items():
+            out[(k, var)] = []
+            for r in rows:
+                # h is rounded in bvc_convergence.txt (4 digits); the levels differ by a factor 2
+                vals = [v for h, v in w.get(k, []) if abs(h - r['h']) <= 5e-3 * r['h']]
+                if not vals:
+                    raise RuntimeError(f'--conv-weighted: no weighted H1 error in {name} for k={k}, h={r["h"]}')
+                out[(k, var)].append(dict(r, H1=vals[-1]))
+        return out
+
+    def mergedW(prefix, k, var):
+        rows = []
+        for n in sorted(os.listdir(conv_weighted)):
+            if re.match(rf'{prefix}_k{k}_N\d+$', n):
+                rows += TW(n).get((k, var), [])
+        uniq = {r['N']: r for r in rows}
         return sorted(uniq.values(), key=lambda r: -r['h'])
 
     saved = []
@@ -664,51 +956,8 @@ def plot(outdir):
         return sorted(u.values(), key=lambda r: -r['h'])
 
     # ---------------- meshes and flat interfaces
-    def cells_file(d):
-        f = os.path.join(outdir, d, 'cells_l0.txt')
-        return f if os.path.exists(f) else None
-    fig, axs = plt.subplots(1, 4, figsize=(12, 3.3))
-    for ax, (d, title) in zip(axs, [('verif_mesh_circle_p2', 'circle, agglomeration'),
-                                    ('verif_mesh_circle_p3', 'circle, extension'),
-                                    ('verif_mesh_flower_p2', 'flower, agglomeration'),
-                                    ('verif_mesh_flower_p3', 'flower, extension')]):
-        f = cells_file(d)
-        if not f:
-            continue
-        cells, itf = {}, []
-        for line in open(f):
-            t = line.split()
-            if t[0] == 'cell':
-                cells[int(t[1])] = dict(box=list(map(float, t[2:6])), loc=int(t[6]), cut=int(t[7]),
-                                        stab=int(t[8]), group=int(t[9]))
-            elif t[0] == 'interface':
-                pts = list(map(float, t[2:]))
-                itf.append((pts[0::2], pts[1::2]))
-        for c in cells.values():
-            x0, y0, x1, y1 = c['box']
-            fc = '#ffffff'
-            if c['group'] >= 0:
-                fc = '#cfcfcf'
-            elif c['cut'] == 1:
-                fc = '#a9c6e8'
-            elif c['cut'] == 2:
-                fc = '#f2b5b0'
-            ax.add_patch(plt.Rectangle((x0, y0), x1 - x0, y1 - y0, facecolor=fc, edgecolor='#8c8c8c', linewidth=0.4))
-        for xs, ys in itf:
-            ax.plot(xs, ys, color='black', linewidth=1.0)
-        for i, c in cells.items():
-            if c['stab'] >= 0 and 'extension' in title:
-                a, b = cells[i]['box'], cells[c['stab']]['box']
-                ax.annotate('', xy=((b[0] + b[2]) / 2, (b[1] + b[3]) / 2), xytext=((a[0] + a[2]) / 2, (a[1] + a[3]) / 2),
-                            arrowprops=dict(arrowstyle='->', color=RED, lw=0.8))
-        ax.set_xlim(0, 1)
-        ax.set_ylim(0, 1)
-        ax.set_aspect('equal')
-        ax.set_title(title)
-        ax.set_xticks([])
-        ax.set_yticks([])
-        ax.grid(False)
-    save(fig, 'meshes2d')
+    plot_meshes2d(outdir, figs, mesh_title_size)
+    saved.append('meshes2d')
 
     # 3D cut meshes (hexahedra, N = 8): background mesh on the back walls, cut
     # cells, flat interface; one cut cell with the loop of chords of its cut faces
@@ -727,6 +976,10 @@ def plot(outdir):
         render_cut_cell(ax, cf, tf)
         ax.set_title('one cut cell of the sphere', loc='center', fontsize=8)
     save(fig, 'meshes3d')
+
+    # 3D counterpart of meshes2d: agglomeration and polynomial extension, one row
+    plot_meshes3d_stab(outdir, figs, mesh_title_size)
+    saved.append('meshes3d_stab')
 
     # thumbnails of the interfaces, one figure per interface: 2D (left), 3D (right)
     import numpy as np
@@ -788,8 +1041,10 @@ def plot(outdir):
     # B2: polynomial extension against cell agglomeration (2D, same weight)
     fig, axs = plt.subplots(2, 2, figsize=(7.2, 6.2))
     for i, (prob, title) in enumerate([('circle', r'circle, $\kappa_2/\kappa_1 = 10^4$'),
-                                       ('flower', 'flower, discontinuous')]):
-        d3, d2 = T(f'conv2d_{prob}_p3'), T(f'conv2d_{prob}_p2')
+                                       ('flower', 'flower, with jumps' if flower59 else 'flower, discontinuous')]):
+        run = 'flower59' if (prob == 'flower' and flower59) else prob
+        TT = TW if (conv_weighted and prob == 'circle') else T
+        d3, d2 = TT(f'conv2d_{run}_p3'), TT(f'conv2d_{run}_p2')
         for j, q in enumerate(['H1', 'L2']):
             kpanel(axs[i, j], lambda k, d3=d3: d3.get((k, 'full'), []), lambda k, d2=d2: d2.get((k, 'full'), []),
                    q, range(4), title, [('extension', '-', 'o', BLACK), ('agglomeration', '--', 'o', 'white')])
@@ -800,11 +1055,14 @@ def plot(outdir):
     for M, mesh in [(3, 'hex'), (4, 'tet')]:
         fig, axs = plt.subplots(2, 2, figsize=(7.2, 6.2))
         for i, (prob, title) in enumerate([('sphere', r'sphere, $\kappa_2/\kappa_1 = 10^4$'),
-                                           ('flower', '3D flower, discontinuous')]):
+                                           ('flower', '3D flower, with jumps' if flower59
+                                            else '3D flower, discontinuous')]):
+            run = 'flower59' if (prob == 'flower' and flower59) else prob
+            MM = mergedW if (conv_weighted and prob == 'sphere') else merged
             for j, q in enumerate(['H1', 'L2']):
                 kpanel(axs[i, j],
-                       lambda k, prob=prob: merged(f'conv3d_{prob}_M{M}_p3_full', k, 'full'),
-                       lambda k, prob=prob: merged(f'conv3d_{prob}_M{M}_p2_full', k, 'full'),
+                       lambda k, run=run, MM=MM: MM(f'conv3d_{run}_M{M}_p3_full', k, 'full'),
+                       lambda k, run=run, MM=MM: MM(f'conv3d_{run}_M{M}_p2_full', k, 'full'),
                        q, range(4), title, [('extension', '-', 'o', BLACK), ('agglomeration', '--', 'o', 'white')])
         save(fig, f'conv3d_{mesh}')
 
@@ -816,6 +1074,20 @@ def plot(outdir):
         for k in range(4):
             xs, es = [], []
             for m in MS:
+                if contrast_weighted:
+                    # ||kappa^{1/2} grad(u - u_h)||, not normalized (as in BEM_2025)
+                    ew = weighted_h1_last(os.path.join(contrast_weighted, f'{pre}_m{m}', 'solution_error_file.txt'), k)
+                    if ew is not None and ew > 0:
+                        xs.append(10.0**m)
+                        es.append(ew)
+                    continue
+                if contrast_energy0:
+                    # energy error of the uncorrected form a_h^0 (runs with BVC_ENERGY0=1)
+                    e0 = energy0_last(os.path.join(contrast_energy0, f'{pre}_m{m}', 'solution_error_file.txt'), k)
+                    if e0 is not None and e0 > 0:
+                        xs.append(10.0**m)
+                        es.append(e0 / energy_norm_contrast(dim, 10.0**m))
+                    continue
                 r = T(f'{pre}_m{m}').get((k, 'full'), [])
                 if r and r[-1]['EN'] > 0:
                     xs.append(10.0**m)
@@ -825,7 +1097,7 @@ def plot(outdir):
         ax.set_xticks([10.0**m for m in MS[::2]])
         ax.xaxis.set_minor_locator(matplotlib.ticker.NullLocator())
         ax.set_xlabel(r'$\kappa_2/\kappa_1$')
-        ax.set_ylabel('relative energy error')
+        ax.set_ylabel(QLAB['H1'] if contrast_weighted else 'relative energy error')
         ys = [y for l in ax.get_lines() for y in l.get_ydata() if y > 0]
         if ys:
             ax.set_ylim(min(ys) / 300, max(ys) * 30)
@@ -884,6 +1156,11 @@ def plot(outdir):
                     u[round(lv['h'], 12)] = lv
         return [u[h] for h in sorted(u, reverse=True)]
     eff = {(case, m[0]): eff_levels(case, m[0], k) for case, k, _ in EFF for m in eff_meth(case)}
+
+    def shown(case):
+        """methods drawn in efficiency and efficiency_times; with --no-curved, the exact curved
+        interface is not drawn but still gives the limit e_inf of the projection"""
+        return [mm for mm in eff_meth(case) if not (no_curved and mm[0] == 'p0')]
 
     def tg(x):
         return x['t_mesh'] + x['t_asm']
@@ -944,7 +1221,7 @@ def plot(outdir):
     fig, axs = plt.subplots(2, 2, figsize=(7.2, 6.0))
     for ax, (case, k, title) in zip(axs.flat, EFF):
         errs = []
-        for m, lab, _, col, mk, ls in eff_meth(case):
+        for m, lab, _, col, mk, ls in shown(case):
             lv = eff[(case, m)]
             if not lv:
                 continue
@@ -972,10 +1249,26 @@ def plot(outdir):
         ax.legend(loc='lower left', fontsize=6, handlelength=2.2, borderpad=0.3, labelspacing=0.25)
     save(fig, 'efficiency')
 
-    fig, axs = plt.subplots(1, 4, figsize=(7.2, 2.9))
+    if times_errors:
+        # second row: H1 error of each bar, with the level of BVC (dashed)
+        fig, A = plt.subplots(2, 4, figsize=(7.2, 4.4), sharex='col', gridspec_kw={'height_ratios': [3, 2]})
+        axs, eaxs = A[0], A[1]
+    else:
+        fig, axs = plt.subplots(1, 4, figsize=(7.2, 2.9))
+        eaxs = [None] * len(axs)
     PARTS = [('t_mesh', 'geometry', '#d9d9d9'), ('t_asm', 'assembly', '#8c8c8c'), ('t_solve', 'solution', '#262626')]
-    for ax, (case, k, title) in zip(axs, EFF):
-        meth = eff_meth(case)
+    ylims = []  # wall-time range of each panel (--times-same-y)
+    elims = []  # H1 error range of each panel (--times-errors)
+    for ax, eax, (case, k, title) in zip(axs, eaxs, EFF):
+        meth = shown(case)
+        errs = []  # (position, H1 error, color, marker) of the bars (--times-errors)
+        b_err = eff[(case, 'p3')][-1].get('H1') if eff[(case, 'p3')] else None
+
+        def err_note(e):
+            """text above a bar: its H1 error, or with --times-ratio its H1 error divided by that of BVC"""
+            if times_ratio and b_err:
+                return dict(text=r'$\times1$' if e == b_err else ratio_text(e / b_err), fontsize=6.5, rotation=0)
+            return dict(text=f'{e:.1e}'.replace('e-0', 'e-'), fontsize=5.5, rotation=90)
         for j, (m, lab, short, col, mk, ls) in enumerate(meth):
             lv = eff[(case, m)]
             if not lv:
@@ -986,8 +1279,10 @@ def plot(outdir):
                 ax.bar(j, x[key], bottom=bottom, width=0.7, color=pc, edgecolor=col, linewidth=1.2,
                        label=plab if j == 0 else None, zorder=3)
                 bottom += x[key]
-            ax.annotate(f"{x.get('H1', float('nan')):.1e}".replace('e-0', 'e-'), (j, bottom), xytext=(0, 2),
-                        textcoords='offset points', ha='center', va='bottom', fontsize=5.5, rotation=90)
+            ax.annotate(xy=(j, bottom), xytext=(0, 2), textcoords='offset points', ha='center', va='bottom',
+                        **err_note(x.get('H1', float('nan'))))
+            if 'H1' in x:
+                errs.append((j, x['H1'], col, mk))
         labels = [mm[2] for mm in meth]
         pj = proj[case]
         if pj is not None:
@@ -997,12 +1292,31 @@ def plot(outdir):
                 ax.bar(j, x['t_asm'], width=0.7, color='white', edgecolor=BLACK, hatch='////', linewidth=0.8, zorder=3)
                 ax.bar(j, x['t_solve'], bottom=x['t_asm'], width=0.7, color=PARTS[2][2], edgecolor=BLACK,
                        linewidth=0.8, zorder=3)
-                ax.annotate(f"{x['H1']:.1e}".replace('e-0', 'e-'), (j, x['t_asm'] + x['t_solve']), xytext=(0, 2),
-                            textcoords='offset points', ha='center', va='bottom', fontsize=5.5, rotation=90)
+                ax.annotate(xy=(j, x['t_asm'] + x['t_solve']), xytext=(0, 2), textcoords='offset points',
+                            ha='center', va='bottom', **err_note(x['H1']))
                 labels.append(f'$r={r}^*$')
+                errs.append((j, x['H1'], BLACK, '*'))
         ax.set_xticks(range(len(labels)))
         ax.set_xticklabels(labels, fontsize=6, rotation=90)
         ax.grid(axis='x', visible=False)
+        if eax is not None and errs:
+            # BVC first, then the sub-triangulation (measured, then projected), joined by a dotted line
+            bvc = [e for j, e, _, _ in errs if j == 0]
+            if bvc:
+                eax.axhline(bvc[0], color=RED, linestyle='--', linewidth=0.8, zorder=2)
+            sub = [(j, e) for j, e, _, _ in errs if j > 0]
+            eax.plot([j for j, _ in sub], [e for _, e in sub], color=BLACK, linestyle=(0, (1, 2)), linewidth=0.8,
+                     zorder=2)
+            for j, e, col, mk in errs:
+                eax.plot(j, e, marker=mk, color=col, markeredgecolor=col, markersize=6 if mk == '*' else 4,
+                         linestyle='none', zorder=3)
+            eax.set_yscale('log')
+            elims.append((min(e for _, e, _, _ in errs) / 5, max(e for _, e, _, _ in errs) * 5))
+            eax.set_ylim(*elims[-1])
+            eax.set_xticks(range(len(labels)))
+            eax.set_xticklabels(labels, fontsize=6, rotation=90)
+            eax.grid(axis='x', visible=False)
+            ax.tick_params(axis='x', labelbottom=False)
         ax.set_title(f'{title}, $k={k}$', fontsize=7.5)
         ax.set_yscale('log')
         tops = [sum(lv[-1][key] for key, _, _ in PARTS) for lv in (eff[(case, mm[0])] for mm in meth) if lv]
@@ -1011,10 +1325,27 @@ def plot(outdir):
         lows = [lv[-1]['t_mesh'] for lv in (eff[(case, mm[0])] for mm in meth) if lv]
         if tops:
             ax.set_ylim(0.5 * min(lows), 20 * max(tops))
+            ylims.append((0.5 * min(lows), 20 * max(tops)))
         from matplotlib.patches import Patch
         ax.legend(handles=[Patch(facecolor=pc, edgecolor='black', linewidth=0.6, label=plab) for _, plab, pc in PARTS],
                   loc='upper left', fontsize=5.5, handlelength=1.2, borderpad=0.3, labelspacing=0.2)
+    if times_same_y and ylims:
+        # one wall-time axis for the four panels, labeled on the first one only
+        lo, hi = min(l for l, _ in ylims), max(h for _, h in ylims)
+        for ax in axs:
+            ax.set_ylim(lo, hi)
+        for ax in axs[1:]:
+            ax.tick_params(axis='y', which='both', labelleft=False)
+    if times_same_y and elims:
+        # one H1 error axis for the four panels of the second row
+        lo, hi = min(l for l, _ in elims), max(h for _, h in elims)
+        for eax in eaxs:
+            eax.set_ylim(lo, hi)
+        for eax in eaxs[1:]:
+            eax.tick_params(axis='y', which='both', labelleft=False)
     axs[0].set_ylabel('wall time [s]')
+    if eaxs[0] is not None:
+        eaxs[0].set_ylabel(QLAB['H1'])
     save(fig, 'efficiency_times')
 
     # ================= report: details of the validation of [Bur_BVC] (its settings)
@@ -1143,6 +1474,35 @@ if __name__ == '__main__':
     ap.add_argument('--only', default=None, help='comma-separated groups')
     ap.add_argument('--list', action='store_true')
     ap.add_argument('--paper', default=None, help='LaTeX folder: copy the figures (pdf) into DIR/figures')
+    ap.add_argument('--mesh-title-size', type=float, default=None,
+                    help='font size (pt) of the panel titles of meshes2d and meshes3d_stab (default: axes.titlesize)')
+    ap.add_argument('--flower59', action='store_true',
+                    help='flower panels of extension2d, conv3d_hex and conv3d_tet: the jumps (59) '
+                         '(groups conv2d59, conv3d59) instead of the discontinuous solution')
+    ap.add_argument('--no-curved', action='store_true',
+                    help='efficiency and efficiency_times without the exact curved interface (BVC against '
+                         'the sub-triangulation only)')
+    ap.add_argument('--times-same-y', action='store_true',
+                    help='efficiency_times: the same wall-time axis in the four panels')
+    ap.add_argument('--times-errors', action='store_true',
+                    help='efficiency_times: second row with the H1 error of each bar and the level of BVC')
+    ap.add_argument('--times-ratio', action='store_true',
+                    help='efficiency_times: above each bar, its H1 error divided by that of BVC (instead of '
+                         'the H1 error)')
+    ap.add_argument('--contrast-energy0', default=None, metavar='DIR',
+                    help='contrast: relative energy error of the uncorrected form a_h^0, read in the runs '
+                         'DIR/contrast{2,3}d_m* made with BVC_ENERGY0=1 (instead of a_h)')
+    ap.add_argument('--contrast-weighted', default=None, metavar='DIR',
+                    help='contrast: H1 error weighted by kappa, ||kappa^{1/2} grad(u - u_h)||, not normalized '
+                         '(as in BEM_2025), read in the runs DIR/contrast{2,3}d_m* (line "Kappa-weighted '
+                         'H1-norm error", instead of the relative energy error)')
+    ap.add_argument('--conv-weighted', default=None, metavar='DIR',
+                    help='extension2d, conv3d_hex, conv3d_tet: circle and sphere panels from the runs of DIR, '
+                         'with the H1 error weighted by kappa (line "Kappa-weighted H1-norm error"), '
+                         'under the usual H1 axis label')
+    ap.add_argument('--plain-labels', action='store_true',
+                    help='error axes labeled "H^1 error" and "L^2 error" (instead of |u - u_h|_{H^1} and '
+                         '||u - u_h||_{L^2})')
     a = ap.parse_args()
     groups = a.only.split(',') if a.only else None
     J = [j for j in jobs() if groups is None or j[0] in groups]
@@ -1173,7 +1533,9 @@ if __name__ == '__main__':
                  1e9, a.eff_threads)
         # projection (only with --only projection): one run at a time
         run_jobs([(n, x, m, t) for g, n, x, m, t in P], os.path.abspath(a.binary), a.outdir, a.mem, 12)
-    saved = plot(a.outdir) if a.plot else None
+    saved = (plot(a.outdir, a.mesh_title_size, a.flower59, a.no_curved, a.times_same_y, a.times_errors,
+                  a.times_ratio, a.contrast_energy0, a.contrast_weighted, a.conv_weighted,
+                  a.plain_labels) if a.plot else None)
     if a.paper:
         import glob, shutil
         src = os.path.join(a.outdir, 'paper', 'figures')

@@ -1150,6 +1150,9 @@ struct run_result {
     T       en2 = 0;    // a_h(e, e), negative if a_h is not coercive (coarse meshes)
     T       H1_ext = 0, L2_ext = 0;  // -p3: extension of the paired polynomial on the ill-cut subcells
     double  t_mesh = 0, t_asm = 0, t_solve = 0, t_err = 0;
+    bool    has_en0 = false;         // -p3 with BVC_ENERGY0=1: a_h^0(e, e) of the uncorrected form
+    T       en02 = 0, EN0 = 0;
+    T       H1k = 0;  // ||kappa^{1/2} grad(u - u_h)||, broken over the subcells (own unknowns)
 };
 
 /* One level with the stabilization by polynomial extension (-p3,
@@ -1421,6 +1424,7 @@ run_level(const simulation_options& opts, std::shared_ptr<level_set<typename Mes
      * e = uhat_h - Ihat_h u */
     tc.tic();
     T e0 = 0, e1 = 0, en = 0;
+    T e1k = 0;   // weighted by kappa
     for (auto& Q : macros) {
         std::vector<long long> key;
         bool cacheable = shape_key(Q, key);
@@ -1456,6 +1460,7 @@ run_level(const simulation_options& opts, std::shared_ptr<level_set<typename Mes
                 }
                 e0 += w * du * du;
                 e1 += w * dg;
+                e1k += prob.kappa[s] * w * dg;
             }
         }
         Vec<T> err = loc - local_interpolant(msh, prob, k, ls_, bopt);
@@ -1463,6 +1468,7 @@ run_level(const simulation_options& opts, std::shared_ptr<level_set<typename Mes
     }
     res.t_err = tc.toc();
     res.H1 = std::sqrt(e1);
+    res.H1k = std::sqrt(e1k);
     res.L2 = std::sqrt(e0);
     res.en2 = en;
     res.EN = std::sqrt(std::max(en, T(0)));
@@ -1716,6 +1722,9 @@ run(const simulation_options& opts)
             if (r.en2 < 0)
                 std::cout << "         Warning: a_h(e, e) = " << r.en2 << " < 0 (a_h is not coercive on this mesh):"
                           << " the energy error is reported as 0" << std::endl;
+            if (r.has_en0)
+                std::cout << "         Energy error with the uncorrected form: " << r.EN0 << " (a0_h(e, e) = "
+                          << r.en02 << ")" << std::endl;
             /* order between the last two meshes, "-" if an error vanishes */
             auto rate = [&](T a, T b) -> std::string {
                 if (!(prev.h > 0 && a > 0 && b > 0))
@@ -1734,8 +1743,13 @@ run(const simulation_options& opts)
             error_file << "Characteristic h size = " << r.h << std::endl;
             error_file << "L2-norm error = " << r.L2 << std::endl;
             error_file << "H1-norm error = " << r.H1 << std::endl;
+            error_file << "Kappa-weighted H1-norm error = " << r.H1k << std::endl;
             error_file << "Energy error = " << r.EN << std::endl;
             error_file << "a_h(e, e) = " << r.en2 << std::endl;
+            if (r.has_en0) {
+                error_file << "Energy error with the uncorrected form = " << r.EN0 << std::endl;
+                error_file << "a0_h(e, e) = " << r.en02 << std::endl;
+            }
             if (opts.prototype == 3) {
                 error_file << "H1-norm error with extension on ill-cut subcells = " << r.H1_ext << std::endl;
                 error_file << "L2-norm error with extension on ill-cut subcells = " << r.L2_ext << std::endl;
